@@ -460,6 +460,17 @@ fn test_op13_power_cap_100w_150w_ufcs_and_55w_pps() {
     // 55W PPS capped by PPS_CAP_MAX=5000
     let pps = cap_for_proto_with_imax(8, 65_000, 55_000, 13700, 5000, 0).unwrap();
     assert_eq!(pps.cap_ma, 5000);
+    // Low-UFCS / high-PPS devices (e.g. PKG110 CAP_MAX=3000, Find X8 CAP_MAX=4000):
+    // PPS_CAP_MAX must NOT be clamped down by UFCS CAP_MAX
+    let pps_pkg = cap_for_proto_with_imax(8, 55_000, 55_000, 3000, 5000, 0).unwrap();
+    assert_eq!(pps_pkg.cap_ma, 5000);
+    let pps_fx8 = cap_for_proto_with_imax(8, 55_000, 55_000, 4000, 5000, 0).unwrap();
+    assert_eq!(pps_fx8.cap_ma, 5000);
+    // Explicit PPS_CAP_MAX=3000 still caps PPS; pps_cap_max<=0 falls back to cap_max.min(5000)
+    let pps_3k = cap_for_proto_with_imax(8, 55_000, 55_000, 9100, 3000, 0).unwrap();
+    assert_eq!(pps_3k.cap_ma, 3000);
+    let pps_fb = cap_for_proto_with_imax(8, 55_000, 55_000, 3000, 0, 0).unwrap();
+    assert_eq!(pps_fb.cap_ma, 3000);
 }
 
 #[test]

@@ -47,10 +47,14 @@ pub fn proto_max_cap_full(
     svooc_cap_max: i64,
 ) -> i64 {
     let mut m = if cap_max > 0 { cap_max } else { UFCS_CAP_MAX };
-    let pps_m = if pps_cap_max > 0 { pps_cap_max } else { 5000 };
     match chgtype {
         8 => {
-            m = m.min(pps_m);
+            let pps_m = if pps_cap_max > 0 {
+                pps_cap_max
+            } else {
+                m.min(5000)
+            };
+            m = pps_m.min(5000);
         }
         15 => {
             m = m.min(UFCS_CAP_MAX);
@@ -72,6 +76,8 @@ pub fn proto_max_cap_full(
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
 /// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters)
 /// and hard-caps at UFCS_CAP_MAX (13700 mA).
+/// Guardrail for PPS(8): uses `pps_cap_max` (decoupled from low-UFCS `cap_max`),
+/// hard-caps at 5000 mA (falling back to `cap_max.min(5000)` only when `pps_cap_max <= 0`).
 /// Guardrail for SVOOC(14): uses `svooc_cap_max` (decoupled from low-UFCS `cap_max`),
 /// hard-caps at SVOOC_CAP_MAX_LIMIT (12700 mA), and quantizes to 100 mA wire steps.
 pub fn cap_for_proto_full(

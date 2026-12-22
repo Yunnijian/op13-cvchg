@@ -966,8 +966,8 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          ENGAGE_MAX_TEMP={engage_max_temp}\n\
          ENGAGE_RESUME_TEMP={engage_resume_temp}\n\
          \n\
-         # ---- 协议电流上限 & 重接管（CAP_MAX 500..13700，本机 DTBO 默认 {cap_max}；PPS<=PPS_CAP_MAX）----\n\
-         # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径）。\n\
+         # ---- 协议电流上限 & 重接管（UFCS<=CAP_MAX，PPS<=PPS_CAP_MAX，SVOOC<=SVOOC_CAP_MAX，三者独立）----\n\
+         # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径，本机 DTBO 默认 {cap_max}）。\n\
          CAP_MAX={cap_max}\n\
          PPS_CAP_MAX={pps_cap_max}\n\
          # SVOOC_CAP_MAX={svooc_cap_max}  # AP VOOCPHY SVOOC 11V 总线 IBUS 上限（500..12700，与低 UFCS 机型的 CAP_MAX 解耦）\n\
