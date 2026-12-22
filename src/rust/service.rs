@@ -20,7 +20,7 @@ use crate::sys::{
     ht_hold_set, kill_module_procs, loaded_ko_abi, other_service_running, pid_alive,
     read_battery_log, read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal,
     shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
-    EXPECTED_KO_ABI,
+    EXPECTED_KO_ABI, SVOOC_CAP_MAX_LIMIT,
 };
 
 const KEEP_LOG: usize = 2;
@@ -472,13 +472,43 @@ impl Drop for ServiceLock {
     }
 }
 
+/// Pre-arm kernel `svooc_init_cap_ma` before USB plug-in so AP VOOCPHY unlocks the
+/// first `ASK_CURRENT_LEVEL` handshake ceiling (auto-cleared to 0 on ADSP, disabled, or HT hold).
+pub(crate) fn sync_svooc_init_cap_for(env: &SysEnv, cfg: &Config, policy: &DevicePolicy) -> bool {
+    if env.dry_run {
+        return true;
+    }
+    let p = env.cvchg_param_dir.join("svooc_init_cap_ma");
+    if !p.exists() {
+        return true;
+    }
+    let caps = PlatformCaps::probe(env);
+    let target_ma = if cfg.svooc_cv_enable == 1 && cfg.vooc_enable == 1 && caps.has_ap_voocphy {
+        let raw = if cfg.svooc_cap_max > 0 {
+            cfg.svooc_cap_max
+        } else {
+            policy.svooc_cap_max().0
+        };
+        let clamped = raw.min(SVOOC_CAP_MAX_LIMIT);
+        if clamped >= 300 {
+            clamped
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    crate::sys::cv_set(env, "svooc_init_cap_ma", &target_ma.to_string())
+}
+
 fn apply_protocol_modes(env: &SysEnv, log_path: &Path) -> Config {
-    let (mut cfg, _policy) = load_config_and_policy(env);
+    let (mut cfg, policy) = load_config_and_policy(env);
     if !cfg.enforce_protocol_safety() {
         append_log(log_path, "ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");
     }
     let _ = sync_protocol_disables(env, cfg.ufcs_enable, cfg.vooc_enable, cfg.pps_enable);
     let _ = sync_plc_force_buck(env, cfg.bypass_force_buck == 1);
+    let _ = sync_svooc_init_cap_for(env, &cfg, &policy);
     cfg
 }
 

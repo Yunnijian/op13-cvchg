@@ -839,6 +839,8 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_ufcs = cfg.ufcs_enable;
     let old_vooc = cfg.vooc_enable;
     let old_pps = cfg.pps_enable;
+    let old_svooc_cv = cfg.svooc_cv_enable;
+    let old_svooc_cap = cfg.svooc_cap_max;
     let old_bypass_buck = cfg.bypass_force_buck;
     let old_cell_series = cfg.cell_series;
 
@@ -892,6 +894,17 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
             deferred_ht = 1;
         } else if pids.ctl_pid == 0 {
             let _ = sync_plc_force_buck_unlocked(env, cfg.bypass_force_buck == 1);
+        }
+    }
+
+    if cfg.svooc_cv_enable != old_svooc_cv
+        || cfg.svooc_cap_max != old_svooc_cap
+        || cfg.vooc_enable != old_vooc
+    {
+        if ht_hold {
+            deferred_ht = 1;
+        } else if pids.ctl_pid == 0 {
+            let _ = crate::service::sync_svooc_init_cap_for(env, &cfg, &policy);
         }
     }
 

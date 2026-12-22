@@ -1712,6 +1712,7 @@ fn sim_19_pkb110_1s_80w_svooc_ap_unstep_100ma_and_cv_stability() {
         ap_fast: true,
         pcc_bypass: false,
         vphy_warm_act: true,
+        ..Default::default()
     });
 
     let rep = run_closed_loop_sim(&sc);
@@ -1757,6 +1758,7 @@ fn sim_20_phz110_2s_100w_svooc_cp_fault_clamp_and_495_ht_handover() {
         ap_fast: true,
         pcc_bypass: false,
         vphy_warm_act: true,
+        ..Default::default()
     });
     sc.disturbances.push(SimDisturbance {
         start_s: 40.0,
@@ -1802,6 +1804,7 @@ fn sim_20_phz110_2s_100w_svooc_cp_fault_clamp_and_495_ht_handover() {
         ap_fast: true,
         pcc_bypass: false,
         vphy_warm_act: true,
+        ..Default::default()
     });
     let rep_f = run_closed_loop_sim(&sc_fault);
     assert_eq!(rep_f.engage_count, 1);
@@ -1849,6 +1852,7 @@ fn sim_21_op13_adsp_svooc_fail_closed_ap_and_adsp_assist() {
         ap_fast: false,
         pcc_bypass: false,
         vphy_warm_act: false,
+        ..Default::default()
     });
     let rep = run_closed_loop_sim(&sc);
     assert_eq!(rep.engage_count, 0, "ADSP PJZ110 must never enter AP Active(Svooc), rep={:?}", rep);
@@ -1886,6 +1890,7 @@ fn sim_22_svooc_zoh_500ms_2000ms_and_kernel_safety_hard_stop() {
         ap_fast: true,
         pcc_bypass: true,
         vphy_warm_act: true,
+        ..Default::default()
     });
     sc.disturbances.push(SimDisturbance {
         start_s: 80.0,
@@ -1939,6 +1944,7 @@ fn sim_22_svooc_zoh_500ms_2000ms_and_kernel_safety_hard_stop() {
         ap_fast: false,
         pcc_bypass: true,
         vphy_warm_act: true,
+        ..Default::default()
     });
     let rep_deg = run_closed_loop_sim(&sc_deg);
     assert_eq!(rep_deg.engage_count, 1);

@@ -252,8 +252,8 @@ pub fn read_warm_stat(env: &SysEnv) -> Option<WarmStat> {
     parse_warm_stat(&raw)
 }
 
-/// Parsed kernel `/sys/module/cvchg/parameters/svooc_stat` (16-col extended or legacy 13-col).
-/// Format: `curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi [ap_fast pcc_bypass vphy_warm_act]`
+/// Parsed kernel `/sys/module/cvchg/parameters/svooc_stat` (19-col extended, 16-col, or legacy 13-col).
+/// Format: `curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi [ap_fast pcc_bypass vphy_warm_act [txbuff_ok init_orig init_sent]]`
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SvoocStat {
     pub curr_ok: bool,
@@ -275,6 +275,12 @@ pub struct SvoocStat {
     pub pcc_bypass: bool,
     /// True when `oplus_voocphy` side 44.0°C WARM slot (`WARM_SLOT_VPHY`) is also active.
     pub vphy_warm_act: bool,
+    /// True when `oplus_voocphy_set_txbuff` first-handshake unlock probe is registered.
+    pub txbuff_ok: bool,
+    /// Original 7-bit `ASK_CURRENT_LEVEL` current level seen at initial handshake (0 if none).
+    pub init_orig: i64,
+    /// True when `svooc_txbuff_pre` raised the first `ASK_CURRENT_LEVEL` ceiling this session.
+    pub init_sent: bool,
 }
 
 impl SvoocStat {
@@ -322,6 +328,11 @@ pub fn parse_svooc_stat(raw: &str) -> Option<SvoocStat> {
     } else {
         (false, false, false)
     };
+    let (txbuff_ok, init_orig, init_sent) = if parts.len() >= 19 {
+        (num(16)? != 0, num(17)?, num(18)? != 0)
+    } else {
+        (false, 0, false)
+    };
     Some(SvoocStat {
         curr_ok: num(0)? != 0,
         full_ok: num(1)? != 0,
@@ -339,6 +350,9 @@ pub fn parse_svooc_stat(raw: &str) -> Option<SvoocStat> {
         ap_fast,
         pcc_bypass,
         vphy_warm_act,
+        txbuff_ok,
+        init_orig,
+        init_sent,
     })
 }
 

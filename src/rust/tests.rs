@@ -5249,14 +5249,81 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
     assert_eq!(ks.vote.as_ref().map(|v| v.voter.as_str()), Some("BAD_SUBBOARD_VOTER"));
     assert_eq!(ks.vote.as_ref().map(|v| v.limit), Some(BusMa(2500)));
 
-    // clear_kernel_hooks resets svooc_ibus_ma / svooc_full_hook / svooc_warm_hook to 0
+    // clear_kernel_hooks resets svooc_ibus_ma / svooc_init_cap_ma / svooc_full_hook / svooc_warm_hook to 0
     fs::write(env.cvchg_param_dir.join("svooc_ibus_ma"), "7300\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_init_cap_ma"), "7300\n").unwrap();
     fs::write(env.cvchg_param_dir.join("svooc_full_hook"), "1\n").unwrap();
     fs::write(env.cvchg_param_dir.join("svooc_warm_hook"), "1\n").unwrap();
     clear_kernel_hooks(&env);
     assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_ibus_ma")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_init_cap_ma")).as_deref(), Some("0"));
     assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_full_hook")).as_deref(), Some("0"));
     assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_warm_hook")).as_deref(), Some("0"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
+    use crate::config::Config;
+    use crate::control::parse_svooc_stat;
+    use crate::device::{lookup_profile, DevicePolicy};
+    use crate::service::sync_svooc_init_cap_for;
+    use crate::sys::read_trimmed;
+
+    // 1. 19-col svooc_stat parsing + backward compat with 16-col & 13-col
+    let st19 = parse_svooc_stat("1 1 1 42 73 0 120 0 1 1 440 495 500 1 0 1 1 25 1").unwrap();
+    assert!(st19.txbuff_ok);
+    assert_eq!(st19.init_orig, 25);
+    assert!(st19.init_sent);
+    let st16 = parse_svooc_stat("1 1 1 42 73 0 120 0 1 1 440 495 500 1 0 1").unwrap();
+    assert!(!st16.txbuff_ok && st16.init_orig == 0 && !st16.init_sent);
+    let st13 = parse_svooc_stat("1 1 1 42 73 0 120 0 1 1 440 495 500").unwrap();
+    assert!(!st13.txbuff_ok && st13.init_orig == 0 && !st13.init_sent);
+
+    // 2. sync_svooc_init_cap_for gates: AP vs ADSP, enable/vooc switches, cap fallback & clamp
+    let (base, env) = make_temp_env("svooc_init_cap_sync");
+    let param = env.cvchg_param_dir.join("svooc_init_cap_ma");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(&param, "0\n").unwrap();
+    let policy = DevicePolicy::from_profile(lookup_profile("PKG110").unwrap(), "6.1-android14-11-4k");
+    let mut cfg = Config::default_for(&policy);
+
+    // AP dual-CP (3) + default SVOOC_CV_ENABLE=0 -> stays 0
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("0"));
+
+    // AP dual-CP (3) + SVOOC_CV_ENABLE=1 -> writes configured 6000
+    cfg.svooc_cv_enable = 1;
+    cfg.vooc_enable = 1;
+    cfg.svooc_cap_max = 6000;
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("6000"));
+
+    // SVOOC_CAP_MAX=0 falls back to policy.svooc_cap_max() (7300 for PKG110)
+    cfg.svooc_cap_max = 0;
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("7300"));
+
+    // SVOOC_CAP_MAX > 12700 clamps to 12700
+    cfg.svooc_cap_max = 15000;
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("12700"));
+
+    // VOOC_ENABLE=0 -> clears to 0
+    cfg.vooc_enable = 0;
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("0"));
+
+    // ADSP (1) -> always 0 even when enabled
+    cfg.vooc_enable = 1;
+    cfg.svooc_cap_max = 7300;
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("0"));
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -5393,6 +5460,7 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
         ap_fast: true,
         pcc_bypass: false,
         vphy_warm_act: true,
+        ..Default::default()
     });
     let mk_sv_obs = |now_ms: u64, sv: Option<SvoocStat>, ks: Option<i64>| TickObs {
         now_ms,

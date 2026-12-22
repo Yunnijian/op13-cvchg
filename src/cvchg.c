@@ -77,7 +77,7 @@ static void puc_restore_all(void);
 
 /* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
  * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
-#define CVCHG_KO_ABI 3
+#define CVCHG_KO_ABI 4
 
 static int ko_abi_get(char *buf, const struct kernel_param *kp)
 {
@@ -2202,6 +2202,15 @@ static atomic_t pdo_recovered = ATOMIC_INIT(0);
 static atomic_t pdo_skipped   = ATOMIC_INIT(0);
 
 static inline bool a64_is_ldrb_uimm(u32 w)     { return (w & 0xFFC00000u) == 0x39400000u; }
+static inline bool a64_is_ldrh_uimm(u32 w)     { return (w & 0xFFC00000u) == 0x79400000u; }
+static inline bool a64_is_ldurh(u32 w)         { return (w & 0xFFE00C00u) == 0x78400000u; }
+static inline int  a64_imm9_s(u32 w)
+{
+	int v = (int)((w >> 12) & 0x1FFu);
+
+	return (v & 0x100) ? (v - 512) : v;
+}
+static inline bool a64_is_bhi(u32 w)           { return (w & 0xFF00001Fu) == 0x54000008u; }
 static inline bool a64_is_strb_wzr_uimm(u32 w) { return (w & 0xFFC0001Fu) == 0x3900001Fu; }
 static inline bool a64_is_cbz_w(u32 w)         { return (w & 0xFF000000u) == 0x34000000u; }
 static inline bool a64_is_cbnz_w(u32 w)        { return (w & 0xFF000000u) == 0x35000000u; }
@@ -2539,6 +2548,7 @@ static inline void svooc_unlock(unsigned long flags) { cv_irq_unlock(&svooc_lock
 /* 动态解码出的 struct oplus_voocphy_manager / oplus_vooc_chip 偏移 */
 static int g_sv_off_expect, g_sv_off_max, g_sv_off_ap, g_sv_off_temp;
 static int g_sv_off_fcl, g_sv_off_pcc, g_sv_off_pcc_en, g_sv_off_ap_slot;
+static int g_sv_off_adapter_type, g_sv_off_txbuff, g_sv_off_ask_cmd;
 static int g_vooc_qtr_nh, g_vooc_qtr_def;
 static int g_vphy_ra_nh, g_vphy_ra_hi;
 
@@ -2550,6 +2560,7 @@ static unsigned long g_sv_safe_s, g_sv_safe_e;
 
 static bool svooc_curr_kp_ok, svooc_notify_kp_ok, svooc_reset_kp_ok;
 static bool svooc_warm_kp_ok, svooc_allow_warm_kp_ok, svooc_vphy_warm_kp_ok;
+static bool svooc_txbuff_kp_ok;
 
 /* 运行期会话态（受 svooc_lock 保护） */
 static unsigned long g_sv_chip;
@@ -2562,7 +2573,14 @@ static bool g_sv_pcc_bypassed;
 static u32 g_sv_stock_ap_period;
 static bool g_sv_ap_fast_active;
 
+/* 首次 ASK_CURRENT_LEVEL 握手解锁会话态（受 svooc_lock 保护，reset_variables 清零） */
+static unsigned long g_sv_init_chip;
+static bool g_sv_init_handled;
+static bool g_sv_init_sent;
+static u32  g_sv_init_orig;
+
 static int svooc_ibus_ma;
+static int svooc_init_cap_ma;
 
 static void svooc_restore_state_locked(void)
 {
@@ -2604,6 +2622,11 @@ static void svooc_restore_state_locked(void)
 	atomic_set(&svooc_req_lvl, 0);
 }
 
+static inline bool svooc_ma_valid(int v)
+{
+	return v == 0 || (v >= 300 && v <= 12700);
+}
+
 static int svooc_ibus_set(const char *val, const struct kernel_param *kp)
 {
 	int v = 0, ret = kstrtoint(val, 0, &v);
@@ -2611,7 +2634,7 @@ static int svooc_ibus_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (v != 0 && (v < 300 || v > 12700))
+	if (!svooc_ma_valid(v))
 		return -EINVAL;
 	svooc_lock(&flags);
 	WRITE_ONCE(svooc_ibus_ma, v);
@@ -2635,6 +2658,33 @@ static const struct kernel_param_ops svooc_ibus_ops = {
 };
 module_param_cb(svooc_ibus_ma, &svooc_ibus_ops, &svooc_ibus_ma, 0644);
 MODULE_PARM_DESC(svooc_ibus_ma, "SVOOC target IBUS in mA (0=passthrough, 300..12700 in 100mA steps)");
+
+static int svooc_init_cap_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (!svooc_ma_valid(v))
+		return -EINVAL;
+	WRITE_ONCE(svooc_init_cap_ma, v);
+	return 0;
+}
+
+static int svooc_init_cap_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(svooc_init_cap_ma));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops svooc_init_cap_ops = {
+	.set = svooc_init_cap_set,
+	.get = svooc_init_cap_get,
+};
+module_param_cb(svooc_init_cap_ma, &svooc_init_cap_ops, &svooc_init_cap_ma, 0644);
+MODULE_PARM_DESC(svooc_init_cap_ma, "SVOOC first ASK_CURRENT_LEVEL unlock cap in mA (0=off, 300..12700; auto rolls back to stock max in ~100ms)");
 
 static int svooc_warm_hook;
 static int svooc_warm_hook_set(const char *val, const struct kernel_param *kp)
@@ -2756,6 +2806,159 @@ static bool svooc_scan_set_fastchg_current(unsigned long fn)
 	g_sv_off_fcl    = off_fcl;
 	g_sv_off_pcc    = off_pcc;
 	g_sv_off_pcc_en = off_pcc_en;
+
+	/* 顺带解码 adapter_type 偏移（ldr wR, [xChip, #off]; cmp wR, #1; b.hi，55/55 镜像唯一命中） */
+	{
+		int at_found = -1, at_cnt = 0;
+
+		for (i = 0; i < n_insns; i++) {
+			u32 w = cv_rd32(fn + (unsigned long)i * 4);
+			u32 rt;
+			int off, d, e;
+
+			if (!a64_is_ldr_w(w) || (int)a64_rn(w) != chip_reg)
+				continue;
+			off = (int)(a64_imm12(w) * 4);
+			if (off < 0x180 || off > 0x400)
+				continue;
+			rt = a64_rd(w);
+			for (d = 1; d <= 3 && i + d < n_insns; d++) {
+				u32 nw = cv_rd32(fn + (unsigned long)(i + d) * 4);
+
+				if (a64_is_cmp_w_1(nw) && a64_rn(nw) == rt) {
+					for (e = 1; e <= 3 && i + d + e < n_insns; e++) {
+						u32 bw = cv_rd32(fn + (unsigned long)(i + d + e) * 4);
+
+						if (a64_is_bhi(bw)) {
+							if (off != at_found) {
+								at_found = off;
+								at_cnt++;
+							}
+							break;
+						}
+					}
+					break;
+				}
+			}
+		}
+		if (at_cnt == 1)
+			g_sv_off_adapter_type = at_found;
+	}
+	return true;
+}
+
+/* 交叉校验 oplus_voocphy_reset_variables 中 current_default == off_expect - 4
+ * （ldr wR, [xChip, #off_expect-4]; ... str wR, [xChip, #off_expect]） */
+static bool __init svooc_verify_default_curr(unsigned long fn, int off_expect)
+{
+	int n_insns = warm_fn_insns(fn, 256);
+	int chip_reg = -1, off_def = off_expect - 4;
+	int i, d, lim;
+
+	if (off_expect <= 4 || n_insns < 24)
+		return false;
+	lim = n_insns < 20 ? n_insns : 20;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0xFFE0FFE0u) == 0xAA0003E0u && a64_rm(w) == 0u && a64_rd(w) >= 19u) {
+			chip_reg = (int)a64_rd(w);
+			break;
+		}
+	}
+	if (chip_reg < 0)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (a64_is_ldr_w(w) && (int)a64_rn(w) == chip_reg &&
+		    (int)(a64_imm12(w) * 4) == off_def) {
+			u32 rt = a64_rd(w);
+
+			for (d = 1; d < 20 && i + d < n_insns; d++) {
+				u32 nw = cv_rd32(fn + (unsigned long)(i + d) * 4);
+
+				if (a64_is_str_w(nw) && (int)a64_rn(nw) == chip_reg &&
+				    a64_rd(nw) == rt &&
+				    (int)(a64_imm12(nw) * 4) == off_expect)
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* 扫描 oplus_voocphy_set_txbuff 解码 tx_buff 与 adapter_ask_cmd 偏移（兼容对齐 ldrh 与奇地址 ldurh，
+ * 要求唯一满足 off_ask_cmd == off_txbuff + 4 的候选对） */
+static bool __init svooc_scan_set_txbuff(unsigned long fn, int *tx_out, int *cmd_out)
+{
+	int n_insns = warm_fn_insns(fn, 256);
+	int chip_reg = -1;
+	int tx_offs[8], n_tx = 0, cmd_offs[16], n_cmd = 0;
+	int pair_tx = -1, pair_cmd = -1, n_pairs = 0;
+	int i, j, lim;
+
+	if (n_insns < 16)
+		return false;
+	lim = n_insns < 20 ? n_insns : 20;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0xFFE0FFE0u) == 0xAA0003E0u && a64_rm(w) == 0u && a64_rd(w) >= 19u) {
+			chip_reg = (int)a64_rd(w);
+			break;
+		}
+	}
+	if (chip_reg < 0)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 rn = a64_rn(w);
+
+		if ((int)rn != chip_reg && rn != 0u)
+			continue;
+		if (a64_is_ldrh_uimm(w) || a64_is_ldurh(w)) {
+			int off = a64_is_ldrh_uimm(w) ? (int)(a64_imm12(w) * 2) : a64_imm9_s(w);
+
+			if (off >= 0x40 && off <= 0x200) {
+				bool dup = false;
+
+				for (j = 0; j < n_tx; j++)
+					if (tx_offs[j] == off)
+						dup = true;
+				if (!dup && n_tx < 8)
+					tx_offs[n_tx++] = off;
+			}
+		}
+		if (a64_is_ldrb_uimm(w)) {
+			int off = (int)a64_imm12(w);
+
+			if (off >= 0x40 && off <= 0x200) {
+				bool dup = false;
+
+				for (j = 0; j < n_cmd; j++)
+					if (cmd_offs[j] == off)
+						dup = true;
+				if (!dup && n_cmd < 16)
+					cmd_offs[n_cmd++] = off;
+			}
+		}
+	}
+	for (i = 0; i < n_tx; i++) {
+		for (j = 0; j < n_cmd; j++) {
+			if (cmd_offs[j] == tx_offs[i] + 4) {
+				pair_tx = tx_offs[i];
+				pair_cmd = cmd_offs[j];
+				n_pairs++;
+			}
+		}
+	}
+	if (n_pairs != 1)
+		return false;
+	*tx_out = pair_tx;
+	*cmd_out = pair_cmd;
 	return true;
 }
 
@@ -3138,6 +3341,102 @@ static int svooc_notify_pre(struct kprobe *kp, struct pt_regs *regs)
 	return 0;
 }
 
+static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	int init_ma = READ_ONCE(svooc_init_cap_ma);
+	unsigned long chip = (unsigned long)regs->regs[0];
+	unsigned long tx0_a, tx1_a, cmd_a, atype_a, exp_a, max_a, def_a, temp_a;
+	unsigned long flags;
+	u8 ask_cmd, tx0, tx1;
+	u32 atype, cur_exp, cur_max, cur_def, cur_temp, tgt_lvl;
+
+	/* 仅在用户态预授权解锁且未进入 PID 接管态时于首次握手触发一次 */
+	if (init_ma < 300 || READ_ONCE(svooc_ibus_ma) >= 300)
+		return 0;
+	if (!kaddr_valid(chip) || (chip & 7))
+		return 0;
+
+	tx0_a   = chip + (unsigned long)g_sv_off_txbuff;
+	tx1_a   = tx0_a + 1;
+	cmd_a   = chip + (unsigned long)g_sv_off_ask_cmd;
+	atype_a = chip + (unsigned long)g_sv_off_adapter_type;
+	exp_a   = chip + (unsigned long)g_sv_off_expect;
+	max_a   = chip + (unsigned long)g_sv_off_max;
+	def_a   = chip + (unsigned long)(g_sv_off_expect - 4);
+	temp_a  = chip + (unsigned long)g_sv_off_temp;
+
+	if (!kaddr_valid(tx0_a) || !kaddr_valid(tx1_a) || !kaddr_valid(cmd_a) ||
+	    !kaddr_valid(atype_a) || (atype_a & 3) || !kaddr_valid(exp_a) || (exp_a & 3) ||
+	    !kaddr_valid(max_a) || (max_a & 3) || !kaddr_valid(def_a) || (def_a & 3) ||
+	    !kaddr_valid(temp_a) || (temp_a & 3))
+		return 0;
+
+	ask_cmd = READ_ONCE(*(const u8 *)cmd_a);
+	if (ask_cmd != 0x03u)	/* ASK_CURRENT_LEVEL */
+		return 0;
+	atype = puc_rd_u32((const void *)atype_a);
+	if (atype != 2u)	/* 仅放行 SVOOC，绝不碰 VOOC 2.0/3.0 */
+		return 0;
+
+	svooc_lock(&flags);
+	if (chip != g_sv_init_chip) {
+		g_sv_init_chip = chip;
+		g_sv_init_handled = false;
+		g_sv_init_sent = false;
+		g_sv_init_orig = 0;
+	}
+	if (g_sv_init_handled) {
+		svooc_unlock(flags);
+		return 0;
+	}
+
+	tx0      = READ_ONCE(*(const u8 *)tx0_a);
+	tx1      = READ_ONCE(*(const u8 *)tx1_a);
+	cur_exp  = puc_rd_u32((const void *)exp_a);
+	cur_max  = puc_rd_u32((const void *)max_a);
+	cur_def  = puc_rd_u32((const void *)def_a);
+	cur_temp = puc_rd_u32((const void *)temp_a);
+
+	/* 逐字节自校验 fail-closed：非标准打包/移位帧/PCC/未知 ROM 格式一律原样放行 */
+	if (cur_exp < 1 || cur_exp > 127 || (tx0 & 0x7Fu) != cur_exp || (tx1 & 0xFCu) != 0) {
+		svooc_unlock(flags);
+		return 0;
+	}
+	if (cur_max < 1 || cur_max > 127 || cur_def < 10 || cur_def > 127 ||
+	    cur_temp < 10 || cur_temp > 127) {
+		svooc_unlock(flags);
+		return 0;
+	}
+
+	tgt_lvl = (u32)(init_ma / 100);
+	if (tgt_lvl > 127)
+		tgt_lvl = 127;
+	if (tgt_lvl > cur_def)
+		tgt_lvl = cur_def;
+	if (tgt_lvl > cur_temp)
+		tgt_lvl = cur_temp;
+	if (g_sv_cp_fault_cap > 0 && tgt_lvl > g_sv_cp_fault_cap)
+		tgt_lvl = g_sv_cp_fault_cap;
+
+	g_sv_init_orig = cur_exp;
+	g_sv_init_handled = true;
+
+	/* 仅覆写 tx_buff[0] 低 7 位与 current_expect；刻意保留 current_max = orig_lvl 不动，
+	 * 使原厂 set_fastchg_current 在 ~100ms 后自动拉回安全原厂档位，直到 PID 接管。 */
+	if (tgt_lvl > cur_exp && cur_max == cur_exp) {
+		WRITE_ONCE(*(u8 *)tx0_a, (u8)((tx0 & 0x80u) | (tgt_lvl & 0x7Fu)));
+		WRITE_ONCE(*(u32 *)exp_a, tgt_lvl);
+		g_sv_init_sent = true;
+		svooc_unlock(flags);
+		if (READ_ONCE(svooc_debug))
+			pr_info("cvchg: svooc init handshake unlocked %u -> %u (max stays %u)\n",
+				cur_exp, tgt_lvl, cur_max);
+		return 0;
+	}
+	svooc_unlock(flags);
+	return 0;
+}
+
 static int svooc_reset_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long flags;
@@ -3150,6 +3449,10 @@ static int svooc_reset_pre(struct kprobe *kp, struct pt_regs *regs)
 	g_sv_cp_fault_cap = 0;
 	g_sv_stock_pcc_en = 0;
 	g_sv_stock_ap_period = 0;
+	g_sv_init_chip = 0;
+	g_sv_init_handled = false;
+	g_sv_init_sent = false;
+	g_sv_init_orig = 0;
 	svooc_unlock(flags);
 	return 0;
 }
@@ -3174,6 +3477,7 @@ static struct kprobe svooc_reset_kp      = { .pre_handler = svooc_reset_pre     
 static struct kprobe svooc_warm_kp       = { .pre_handler = svooc_warm_pre      };
 static struct kprobe svooc_allow_warm_kp = { .pre_handler = svooc_warm_pre      };
 static struct kprobe svooc_vphy_warm_kp  = { .pre_handler = svooc_vphy_warm_pre };
+static struct kprobe svooc_txbuff_kp     = { .pre_handler = svooc_txbuff_pre    };
 
 static int svooc_stat_get(char *buf, const struct kernel_param *kp)
 {
@@ -3181,18 +3485,21 @@ static int svooc_stat_get(char *buf, const struct kernel_param *kp)
 	bool w_cap = READ_ONCE(warm_slots[WARM_SLOT_VOOC].captured);
 	bool vw_act = READ_ONCE(warm_slots[WARM_SLOT_VPHY].active);
 	unsigned long flags;
-	u32 cp_fault;
-	bool ap_fast, pcc_byp;
+	u32 cp_fault, init_orig;
+	bool ap_fast, pcc_byp, init_sent;
 
 	svooc_lock(&flags);
-	cp_fault = g_sv_cp_fault_cap;
-	ap_fast  = g_sv_ap_fast_active;
-	pcc_byp  = g_sv_pcc_bypassed;
+	cp_fault  = g_sv_cp_fault_cap;
+	ap_fast   = g_sv_ap_fast_active;
+	pcc_byp   = g_sv_pcc_bypassed;
+	init_orig = g_sv_init_orig;
+	init_sent = g_sv_init_sent;
 	svooc_unlock(flags);
 
-	/* 16列（前 13 列向后兼容）：
+	/* 19列（前 13 / 16 列向后兼容）：
 	 * curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked
-	 * warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act */
+	 * warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act
+	 * txbuff_ok init_orig init_sent */
 	n += int_str(buf + n, svooc_curr_kp_ok ? 1 : 0);
 	buf[n++] = ' ';
 	n += int_str(buf + n, svooc_notify_kp_ok ? 1 : 0);
@@ -3224,13 +3531,19 @@ static int svooc_stat_get(char *buf, const struct kernel_param *kp)
 	n += int_str(buf + n, pcc_byp ? 1 : 0);
 	buf[n++] = ' ';
 	n += int_str(buf + n, vw_act ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, svooc_txbuff_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, (int)init_orig);
+	buf[n++] = ' ';
+	n += int_str(buf + n, init_sent ? 1 : 0);
 	buf[n++] = '\n';
 	return n;
 }
 
 static const struct kernel_param_ops svooc_stat_ops = { .get = svooc_stat_get };
 module_param_cb(svooc_stat, &svooc_stat_ops, NULL, 0444);
-MODULE_PARM_DESC(svooc_stat, "read: curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act");
+MODULE_PARM_DESC(svooc_stat, "read: curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act txbuff_ok init_orig init_sent");
 
 static void __init svooc_resolve_range(const char *mod_sym, const char *plain_sym,
 				       int max_insns, unsigned long *s_out, unsigned long *e_out)
@@ -3302,13 +3615,38 @@ static void __init svooc_init_hooks(void)
 						   "oplus_chg_v2:oplus_voocphy_set_fastchg_current",
 						   "oplus_voocphy_set_fastchg_current") == 0) {
 				svooc_curr_kp_ok = true;
-				pr_info("cvchg: svooc curr @ %px (exp=%#x max=%#x ap=%#x temp=%#x fcl=%#x pcc=%#x pcc_en=%#x slot=%#x)\n",
+				pr_info("cvchg: svooc curr @ %px (exp=%#x max=%#x ap=%#x temp=%#x fcl=%#x pcc=%#x pcc_en=%#x slot=%#x atype=%#x)\n",
 					svooc_curr_kp.addr, g_sv_off_expect, g_sv_off_max,
 					g_sv_off_ap, g_sv_off_temp, g_sv_off_fcl,
-					g_sv_off_pcc, g_sv_off_pcc_en, g_sv_off_ap_slot);
+					g_sv_off_pcc, g_sv_off_pcc_en, g_sv_off_ap_slot,
+					g_sv_off_adapter_type);
 			} else {
 				unregister_kprobe(&svooc_reset_kp);
 				svooc_reset_kp_ok = false;
+			}
+		}
+	}
+
+	/* 首次握手 ASK_CURRENT_LEVEL 解锁钩子（依赖 curr/reset、default_curr 交叉校验及 unique tx/cmd 对） */
+	if (svooc_curr_kp_ok && svooc_reset_kp_ok && g_sv_off_expect > 4 &&
+	    g_sv_off_adapter_type > 0) {
+		unsigned long rst_fn = warm_sym_addr_mod(
+			"oplus_chg_v2:oplus_voocphy_reset_variables",
+			"oplus_voocphy_reset_variables");
+		unsigned long tx_fn = warm_sym_addr_mod(
+			"oplus_chg_v2:oplus_voocphy_set_txbuff",
+			"oplus_voocphy_set_txbuff");
+
+		if (rst_fn && tx_fn && svooc_verify_default_curr(rst_fn, g_sv_off_expect) &&
+		    svooc_scan_set_txbuff(tx_fn, &g_sv_off_txbuff, &g_sv_off_ask_cmd)) {
+			if (cv_register_kprobe_mod(&svooc_txbuff_kp,
+						   "oplus_chg_v2:oplus_voocphy_set_txbuff",
+						   "oplus_voocphy_set_txbuff") == 0) {
+				svooc_txbuff_kp_ok = true;
+				pr_info("cvchg: svooc txbuff @ %px (tx=%#x cmd=%#x atype=%#x def=%#x)\n",
+					svooc_txbuff_kp.addr, g_sv_off_txbuff,
+					g_sv_off_ask_cmd, g_sv_off_adapter_type,
+					g_sv_off_expect - 4);
 			}
 		}
 	}
@@ -3892,21 +4230,21 @@ puc_skip:;
 
 	/* 所有钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
 	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok &&
-	    !pdo_kp_ok && !svooc_curr_kp_ok && !svooc_notify_kp_ok &&
+	    !pdo_kp_ok && !svooc_curr_kp_ok && !svooc_notify_kp_ok && !svooc_txbuff_kp_ok &&
 	    !svooc_warm_kp_ok && !svooc_allow_warm_kp_ok && !svooc_vphy_warm_kp_ok &&
 	    !tfg_kp_ok && !ufcs_raw_kp_ok) {
 		pr_err("cvchg: 所有钩子都未注册成功，拒绝加载\n");
 		return -ENOENT;
 	}
 
-	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d svooc=%d/%d/%d+%d/%d tfg=%d ufcs_raw=%d) —— 默认全关\n",
+	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d svooc=%d/%d/%d+%d/%d+tx=%d tfg=%d ufcs_raw=%d) —— 默认全关\n",
 		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0,
 		warm_ufcs_mon_ok ? 1 : 0, warm_ufcs_gw_ok ? 1 : 0,
 		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0,
 		pdo_kp_ok ? 1 : 0,
 		svooc_curr_kp_ok ? 1 : 0, svooc_notify_kp_ok ? 1 : 0,
 		svooc_warm_kp_ok ? 1 : 0, svooc_allow_warm_kp_ok ? 1 : 0,
-		svooc_vphy_warm_kp_ok ? 1 : 0,
+		svooc_vphy_warm_kp_ok ? 1 : 0, svooc_txbuff_kp_ok ? 1 : 0,
 		tfg_kp_ok ? 1 : 0, ufcs_raw_kp_ok ? 1 : 0);
 	return 0;
 }
@@ -3922,6 +4260,7 @@ static void __exit cvchg_exit(void)
 	WRITE_ONCE(svooc_full_hook, false);
 	WRITE_ONCE(svooc_warm_hook, 0);
 	WRITE_ONCE(svooc_ibus_ma, 0);
+	WRITE_ONCE(svooc_init_cap_ma, 0);
 
 	/* 先反注册全部 kprobe，确保没有在途回调会在 restore 之后把改写值再写回去 */
 	if (ufcs_raw_kp_ok) {
@@ -3935,6 +4274,10 @@ static void __exit cvchg_exit(void)
 	if (tfg_kp_ok) {
 		unregister_kprobe(&tfg_kp);
 		tfg_kp_ok = false;
+	}
+	if (svooc_txbuff_kp_ok) {
+		unregister_kprobe(&svooc_txbuff_kp);
+		svooc_txbuff_kp_ok = false;
 	}
 	if (svooc_curr_kp_ok) {
 		unregister_kprobe(&svooc_curr_kp);

@@ -17,7 +17,7 @@ use crate::device::{PlatformCaps, ProtoDisableMode};
 pub const MODULE_VERSION: &str = "v2.4.0-beta.3";
 /// Monotonic kernel module ABI version; must match `CVCHG_KO_ABI` in `src/cvchg.c`.
 /// Bumped whenever hooks/params change so soft-reboot/in-place upgrades hot-replace stale `cvchg.ko`.
-pub const EXPECTED_KO_ABI: i64 = 3;
+pub const EXPECTED_KO_ABI: i64 = 4;
 pub const UFCS_CAP_MAX: i64 = 13700;
 /// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
 pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;
@@ -1245,6 +1245,7 @@ pub fn clear_kernel_hooks(env: &SysEnv) {
         "warm_hook",
         "pdo_hook",
         "svooc_ibus_ma",
+        "svooc_init_cap_ma",
         "svooc_full_hook",
         "svooc_warm_hook",
     ] {
