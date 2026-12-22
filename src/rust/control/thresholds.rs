@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::Config;
+use crate::control::proto::FastProto;
 use crate::device::DevicePolicy;
 use crate::sys::{
     parse_i64_strict, parse_votable_status_line, read_full, read_trimmed, SysEnv, VotableStatusLine,
@@ -126,7 +127,11 @@ pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
 
 /// Returns true when the active protocol's effective setpoint exceeds the device's stock
 /// no-ladder safe clamp (eliminates the legacy `>= 4500mV` hardcode that blocked 12 low-FV SKUs).
+/// SVOOC(14) bypasses `puc_strategy` (`ladder_hook`) because un-stepping is handled directly via `svooc_ibus_ma`.
 pub const fn need_ladder_hook(eff_setpoint: CellMv, policy: &DevicePolicy, chgtype: i64) -> bool {
+    if matches!(FastProto::from_chgtype(chgtype), Some(FastProto::Svooc)) {
+        return false;
+    }
     eff_setpoint.0 > policy.no_ladder_clamp_for_proto(chgtype).0
 }
 
@@ -246,6 +251,130 @@ pub fn read_warm_stat(env: &SysEnv) -> Option<WarmStat> {
     parse_warm_stat(&raw)
 }
 
+/// Parsed kernel `/sys/module/cvchg/parameters/svooc_stat` (16-col extended or legacy 13-col).
+/// Format: `curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi [ap_fast pcc_bypass vphy_warm_act]`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvoocStat {
+    pub curr_ok: bool,
+    pub full_ok: bool,
+    pub warm_ok: bool,
+    pub ap_seen: i64,
+    pub req_lvl: i64,
+    pub cp_fault: i64,
+    pub curr_patched: i64,
+    pub full_blocked: i64,
+    pub warm_cap: bool,
+    pub warm_act: bool,
+    pub warm_orig: Temp01C,
+    pub warm_tgt: Temp01C,
+    pub warm_hi: Temp01C,
+    /// True when kernel accelerated `ap_event` timer period from 2000ms to 500ms.
+    pub ap_fast: bool,
+    /// True when kernel suppressed `pcc_support` on a PCC-enabled SKU.
+    pub pcc_bypass: bool,
+    /// True when `oplus_voocphy` side 44.0°C WARM slot (`WARM_SLOT_VPHY`) is also active.
+    pub vphy_warm_act: bool,
+}
+
+impl SvoocStat {
+    /// Minimum required kernel hooks for safe AP-VOOCPHY SVOOC takeover.
+    pub const fn hooks_ready(&self) -> bool {
+        self.curr_ok && self.full_ok
+    }
+
+    /// Slave-CP / IBUS fault hardware clamp (30 -> 3000 mA IBUS), if latched by kernel.
+    pub const fn cp_fault_cap_ma(&self) -> Option<BusMa> {
+        if self.cp_fault > 0 {
+            Some(BusMa(self.cp_fault * 100))
+        } else {
+            None
+        }
+    }
+
+    /// Kernel-authoritative SVOOC WARM target temperature (typically 495 = 49.5°C below 50.0°C vooc_high_temp).
+    pub const fn captured_warm_target(&self) -> Option<Temp01C> {
+        if self.warm_cap && self.warm_tgt.0 >= 400 && self.warm_tgt.0 <= 550 {
+            Some(self.warm_tgt)
+        } else {
+            None
+        }
+    }
+
+    /// Kernel-authoritative SVOOC `vooc_high_temp` ceiling (typically 500 = 50.0°C).
+    pub const fn captured_warm_hi(&self) -> Option<Temp01C> {
+        if self.warm_cap && self.warm_hi.0 >= 450 && self.warm_hi.0 <= 580 {
+            Some(self.warm_hi)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn parse_svooc_stat(raw: &str) -> Option<SvoocStat> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 13 {
+        return None;
+    }
+    let num = |i: usize| -> Option<i64> { parse_i64_strict(parts.get(i).copied()?) };
+    let (ap_fast, pcc_bypass, vphy_warm_act) = if parts.len() >= 16 {
+        (num(13)? != 0, num(14)? != 0, num(15)? != 0)
+    } else {
+        (false, false, false)
+    };
+    Some(SvoocStat {
+        curr_ok: num(0)? != 0,
+        full_ok: num(1)? != 0,
+        warm_ok: num(2)? != 0,
+        ap_seen: num(3)?,
+        req_lvl: num(4)?,
+        cp_fault: num(5)?,
+        curr_patched: num(6)?,
+        full_blocked: num(7)?,
+        warm_cap: num(8)? != 0,
+        warm_act: num(9)? != 0,
+        warm_orig: Temp01C(num(10)?),
+        warm_tgt: Temp01C(num(11)?),
+        warm_hi: Temp01C(num(12)?),
+        ap_fast,
+        pcc_bypass,
+        vphy_warm_act,
+    })
+}
+
+pub fn read_svooc_stat(env: &SysEnv) -> Option<SvoocStat> {
+    let raw = read_trimmed(&env.cvchg_param_dir.join("svooc_stat"))?;
+    parse_svooc_stat(&raw)
+}
+
+/// Read-only battery protection-board fuel-gauge die temperature (`T_FG`) reported by `cvchg.ko`.
+/// Format: `ok temp01 seq` (`temp01` in 0.1°C, e.g. `750` = 75.0°C; OEM `TFG_VOTER` hard-cuts at 80.0°C).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TfgStat {
+    pub ok: bool,
+    pub temp_01c: Temp01C,
+    pub seq: u32,
+}
+
+pub fn parse_tfg_stat(raw: &str) -> Option<TfgStat> {
+    let mut it = raw.split_whitespace();
+    let ok = parse_i64_strict(it.next()?)? != 0;
+    let temp = parse_i64_strict(it.next()?)?;
+    let seq = parse_i64_strict(it.next()?)?;
+    if !(-400..=1500).contains(&temp) || seq < 0 {
+        return None;
+    }
+    Some(TfgStat {
+        ok,
+        temp_01c: Temp01C(temp),
+        seq: seq as u32,
+    })
+}
+
+pub fn read_tfg_stat(env: &SysEnv) -> Option<TfgStat> {
+    let raw = read_trimmed(&env.cvchg_param_dir.join("tfg_stat"))?;
+    parse_tfg_stat(&raw)
+}
+
 /// Unified high-temperature handover & hook ceiling bounds (single source of truth across
 /// `control/`, `service.rs`, and `webui.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,16 +384,28 @@ pub struct TempBounds {
     pub full_hook_max: Temp01C,
 }
 
-pub fn effective_temp_bounds_for_proto(
+pub fn effective_temp_bounds_with_svooc(
     cfg: &Config,
     policy: &DevicePolicy,
     warm_stat: Option<&WarmStat>,
+    svooc_stat: Option<&SvoocStat>,
     chgtype: Option<i64>,
 ) -> TempBounds {
-    let warm_or_policy = warm_stat
-        .and_then(|w| w.captured_target_temp(chgtype))
-        .unwrap_or_else(|| policy.default_engage_max_temp_01c());
-    let engage_max = cfg.engage_max_temp.min(warm_or_policy.0).clamp(350, 500);
+    let is_svooc = chgtype.and_then(FastProto::from_chgtype) == Some(FastProto::Svooc)
+        || (chgtype.is_none() && svooc_stat.is_some_and(|s| s.warm_act));
+    let warm_or_policy = if is_svooc {
+        svooc_stat
+            .and_then(SvoocStat::captured_warm_target)
+            .unwrap_or_else(|| policy.default_engage_max_temp_01c())
+    } else {
+        warm_stat
+            .and_then(|w| w.captured_target_temp(chgtype))
+            .unwrap_or_else(|| policy.default_engage_max_temp_01c())
+    };
+    let engage_max = cfg
+        .engage_max_temp
+        .min(warm_or_policy.0)
+        .clamp(350, crate::device::MAX_SAFE_TEMP_01C);
     let full_hook_max = cfg.full_hook_max_temp.min(engage_max).max(300);
     let engage_resume = cfg.engage_resume_temp.min(engage_max - 10).max(300);
     TempBounds {
@@ -274,6 +415,17 @@ pub fn effective_temp_bounds_for_proto(
     }
 }
 
+#[cfg(test)]
+pub fn effective_temp_bounds_for_proto(
+    cfg: &Config,
+    policy: &DevicePolicy,
+    warm_stat: Option<&WarmStat>,
+    chgtype: Option<i64>,
+) -> TempBounds {
+    effective_temp_bounds_with_svooc(cfg, policy, warm_stat, None, chgtype)
+}
+
+#[cfg(test)]
 pub fn effective_temp_bounds(
     cfg: &Config,
     policy: &DevicePolicy,
@@ -289,10 +441,8 @@ pub fn read_effective_temp_bounds(
     chgtype: Option<i64>,
 ) -> TempBounds {
     let ws = read_warm_stat(env);
-    match chgtype {
-        Some(ct) => effective_temp_bounds_for_proto(cfg, policy, ws.as_ref(), Some(ct)),
-        None => effective_temp_bounds(cfg, policy, ws.as_ref()),
-    }
+    let svs = read_svooc_stat(env);
+    effective_temp_bounds_with_svooc(cfg, policy, ws.as_ref(), svs.as_ref(), chgtype)
 }
 
 /// Active OEM hardware/connector safety vote extracted from `*_CURR/status`.
@@ -313,7 +463,11 @@ pub struct KernelSafetyParseResult {
 fn is_kernel_safety_voter(client: &str) -> bool {
     matches!(
         client,
-        "BTB_TEMP_OVER_VOTER" | "USBTEMP_VOTER" | "VERITY_VOTER" | "CABLE_MAX_VOTER"
+        "BTB_TEMP_OVER_VOTER"
+            | "USBTEMP_VOTER"
+            | "VERITY_VOTER"
+            | "CABLE_MAX_VOTER"
+            | "BAD_SUBBOARD_VOTER"
     ) || client.contains("SUB_BTB")
 }
 
@@ -371,18 +525,14 @@ pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
 }
 
 pub fn read_kernel_safety(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
-    let node = match chgtype {
-        15 => "UFCS_CURR",
-        8 => "PPS_CURR",
-        _ => {
-            return KernelSafetyParseResult {
-                vote: None,
-                malformed_lines: 0,
-                node_missing: true,
-            };
-        }
+    let Some(proto) = FastProto::from_chgtype(chgtype) else {
+        return KernelSafetyParseResult {
+            vote: None,
+            malformed_lines: 0,
+            node_missing: true,
+        };
     };
-    let path = env.vot_dir.join(node).join("status");
+    let path = env.vot_dir.join(proto.votable_node()).join("status");
     match read_full(&path) {
         Some(content) => parse_kernel_safety_votes(&content),
         None => KernelSafetyParseResult {

@@ -294,8 +294,10 @@ fn apply_protocol_modes(env: &SysEnv, log_path: &Path) -> Config {
 
 fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (bool, Config) {
     let (cfg, policy) = load_config_and_policy(env);
-    let tb = read_effective_temp_bounds(env, &cfg, &policy, None);
-    let bt = read_battery_log(env).map(|b| b.batt_temp);
+    let batt = read_battery_log(env);
+    let bt = batt.as_ref().map(|b| b.batt_temp);
+    let active_ct = batt.as_ref().map(|b| b.charge_type).filter(|&ct| ct > 0);
+    let tb = read_effective_temp_bounds(env, &cfg, &policy, active_ct);
     if ht_hold_is_active(env, bt, tb.engage_max.0, tb.engage_resume.0) {
         if let Some(t) = bt {
             if t >= tb.engage_max.0 {
@@ -674,8 +676,10 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     if let Some(warn) = cfg0.above_device_fv_warning(&policy0) {
         append_log(&log_path, &warn);
     }
-    let tb0 = read_effective_temp_bounds(&env, &cfg0, &policy0, None);
-    let boot_bt = read_battery_log(&env).map(|b| b.batt_temp);
+    let boot_batt = read_battery_log(&env);
+    let boot_bt = boot_batt.as_ref().map(|b| b.batt_temp);
+    let boot_ct = boot_batt.as_ref().map(|b| b.charge_type).filter(|&ct| ct > 0);
+    let tb0 = read_effective_temp_bounds(&env, &cfg0, &policy0, boot_ct);
     if ht_hold_is_active(&env, boot_bt, tb0.engage_max.0, tb0.engage_resume.0) {
         ht_hold_set(&env);
         let _ = sync_plc_force_buck(&env, false);
@@ -699,11 +703,13 @@ pub fn run_service(mut env: SysEnv) -> i32 {
                 read_trimmed(&env.cvchg_param_dir.join("warm_stat")).unwrap_or_else(|| "NA".into());
             let pds =
                 read_trimmed(&env.cvchg_param_dir.join("pdo_stat")).unwrap_or_else(|| "NA".into());
+            let svs = read_trimmed(&env.cvchg_param_dir.join("svooc_stat"))
+                .unwrap_or_else(|| "NA".into());
             append_log(
                 &log_path,
                 &format!(
-                    "hooks ready: puc_stat={} warm_stat={} pdo_stat={}",
-                    ps, ws, pds
+                    "hooks ready: puc_stat={} warm_stat={} pdo_stat={} svooc_stat={}",
+                    ps, ws, pds, svs
                 ),
             );
         }

@@ -8,12 +8,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::power::cap_from_power;
 use crate::sys::{
     cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
     read_battery_log, read_device_power_w, read_full, read_trimmed, read_ufcs_hw_max_ma,
-    write_atomic, SysEnv, VOT_NODES,
+    write_atomic, SysEnv, SVOOC_CAP_MAX_LIMIT, VOT_NODES,
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
+
+/// Unified safe temperature ceiling across all devices & protocols (UFCS / PPS / AP-SVOOC / ADSP-SVOOC):
+/// `495` = 49.5°C — stays below 50.0°C stock `OVER_HIGH` (MT6993 & SVOOC `vooc_high_temp`) and keeps
+/// `35.0°C` shell_back injection strictly inside the kernel `|ΔT| <= 14.9°C` check (`49.5 - 35.0 = 14.5`).
+pub const MAX_SAFE_TEMP_01C: i64 = 495;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocVendor {
@@ -86,6 +92,10 @@ pub enum ProtoDisableMode {
 pub struct PlatformCaps {
     pub has_ufcs_curr: bool,
     pub has_pps_curr: bool,
+    pub has_vooc_curr: bool,
+    pub has_ap_voocphy: bool,
+    /// True when DT explicitly reports `oplus,voocphy_support == 1` (Qualcomm ADSP); blocks runtime fallback.
+    pub ap_voocphy_known_adsp: bool,
     pub has_ufcs_disable: bool,
     pub has_vooc_disable: bool,
     pub has_pps_disable: bool,
@@ -104,6 +114,9 @@ impl PlatformCaps {
         Self {
             has_ufcs_curr: vot_exists("UFCS_CURR"),
             has_pps_curr: vot_exists("PPS_CURR"),
+            has_vooc_curr: vot_exists("VOOC_CURR"),
+            has_ap_voocphy: false,
+            ap_voocphy_known_adsp: false,
             has_ufcs_disable: vot_exists("UFCS_DISABLE"),
             has_vooc_disable: vot_exists("VOOC_DISABLE"),
             has_pps_disable: vot_exists("PPS_DISABLE"),
@@ -119,12 +132,15 @@ impl PlatformCaps {
     pub fn probe(env: &SysEnv) -> Self {
         let mut caps = Self::probe_votables(env);
         caps.has_shell_back_tz = find_shell_back_tz(env).is_some();
+        let (is_ap, is_adsp) = detect_voocphy_mode(env);
+        caps.has_ap_voocphy = is_ap;
+        caps.ap_voocphy_known_adsp = is_adsp;
         caps
     }
 
     /// Core Oplus votables required to safely run (fail-closed: CHG_DISABLE is required for FAILSAFE latch).
     pub const fn is_supported(&self) -> bool {
-        (self.has_ufcs_curr || self.has_pps_curr)
+        (self.has_ufcs_curr || self.has_pps_curr || self.has_ap_voocphy)
             && self.has_fv_max
             && self.has_cool_down
             && self.has_chg_disable
@@ -134,8 +150,15 @@ impl PlatformCaps {
         match chgtype {
             15 => self.has_ufcs_curr,
             8 => self.has_pps_curr,
+            14 => self.has_ap_voocphy,
             _ => false,
         }
+    }
+
+    /// True when this device uses Qualcomm ADSP VOOCPHY and exposes `VOOC_CURR` + `COOL_DOWN`,
+    /// enabling optional pure-userspace AP-side soft thermal-ceiling relaxation (no kernel hooks).
+    pub const fn supports_adsp_vooc_assist(&self) -> bool {
+        self.ap_voocphy_known_adsp && self.has_vooc_curr && self.has_cool_down
     }
 
     pub fn disable_mode_for(&self, node: &str) -> ProtoDisableMode {
@@ -160,7 +183,7 @@ impl PlatformCaps {
             return Err(format!(
                 "incomplete oplus votables under {} (proto={} fv={} cool={} chg_dis={})",
                 vot_dir.display(),
-                self.has_ufcs_curr || self.has_pps_curr,
+                self.has_ufcs_curr || self.has_pps_curr || self.has_ap_voocphy,
                 self.has_fv_max,
                 self.has_cool_down,
                 self.has_chg_disable
@@ -197,23 +220,24 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
-    /// Kernel `warm_hook` adaptive target temperature (mirrors `cvchg.c`: `v_hi > 500 ? 500 : v_hi - 5`).
+    /// Unified kernel `warm_hook` target temperature (mirrors `cvchg.c`: capped at `495` = 49.5°C).
     pub const fn warm_target_temp_01c(&self) -> i64 {
-        if self.over_high_temp_01c > 500 {
-            500
+        let cap = self.over_high_temp_01c - 5;
+        if cap < MAX_SAFE_TEMP_01C {
+            cap
         } else {
-            self.over_high_temp_01c - 5
+            MAX_SAFE_TEMP_01C
         }
     }
 
-    /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`).
+    /// Default userspace high-temp handover threshold (unified `495` = 49.5°C).
     #[allow(dead_code)]
     pub const fn default_engage_max_temp_01c(&self) -> i64 {
         let wt = self.warm_target_temp_01c();
-        if wt < 500 {
+        if wt < MAX_SAFE_TEMP_01C {
             wt
         } else {
-            500
+            MAX_SAFE_TEMP_01C
         }
     }
 }
@@ -534,7 +558,7 @@ impl DevicePolicy {
             pps_cap_max: BusMa(5000),
             vooc_max_w,
             over_high_temp: Temp01C(510),
-            warm_target_temp: Temp01C(500),
+            warm_target_temp: Temp01C(MAX_SAFE_TEMP_01C),
         }
     }
 
@@ -548,13 +572,25 @@ impl DevicePolicy {
         self.vooc_max_w > 0 && self.ufcs_max_w() + 10 <= self.vooc_max_w
     }
 
-    /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`):
-    /// automatically `495` (49.5°C) on MT6993 `OVER_HIGH=500` devices, `500` (50.0°C) otherwise.
+    /// Calibrated SVOOC 11V-bus current ceiling (mA, 100mA steps) derived from `vooc_max_w`,
+    /// decoupled from `cap_max` so low-UFCS / high-SVOOC devices (e.g. 44W UFCS / 80W SVOOC)
+    /// unlock full SVOOC power.
+    pub fn svooc_cap_max(&self) -> BusMa {
+        if self.vooc_max_w > 0 {
+            let raw = cap_from_power(self.vooc_max_w * 1000);
+            let q = ((raw / 100) * 100).clamp(1500, SVOOC_CAP_MAX_LIMIT);
+            BusMa(q)
+        } else {
+            BusMa(9100)
+        }
+    }
+
+    /// Default userspace high-temp handover threshold (unified `495` = 49.5°C across all devices/protocols).
     pub const fn default_engage_max_temp_01c(&self) -> Temp01C {
-        if self.warm_target_temp.0 < 500 {
+        if self.warm_target_temp.0 < MAX_SAFE_TEMP_01C {
             self.warm_target_temp
         } else {
-            Temp01C(500)
+            Temp01C(MAX_SAFE_TEMP_01C)
         }
     }
 
@@ -610,29 +646,92 @@ fn parse_fdt_u32_be(path: &Path) -> Option<u32> {
     }
 }
 
-fn find_dt_prop_bounded(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+fn find_dt_prop_matching<T, F: Fn(&Path) -> Option<T>>(
+    dir: &Path,
+    target_name: &str,
+    max_depth: usize,
+    parse: &F,
+) -> Option<T> {
     let direct = dir.join(target_name);
     if direct.is_file() {
-        return Some(direct);
+        if let Some(v) = parse(&direct) {
+            return Some(v);
+        }
     }
     if max_depth == 0 {
         return None;
     }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
-        let p = entry.path();
         // Skip symlinks to prevent loops in sysfs/devicetree
         let ft = match entry.file_type() {
             Ok(t) => t,
             Err(_) => continue,
         };
         if ft.is_dir() {
-            if let Some(found) = find_dt_prop_bounded(&p, target_name, max_depth - 1) {
-                return Some(found);
+            if let Some(v) = find_dt_prop_matching(&entry.path(), target_name, max_depth - 1, parse)
+            {
+                return Some(v);
             }
         }
     }
     None
+}
+
+/// Probe DT `oplus,voocphy_support` (1=ADSP, 2=AP_SINGLE_CP, 3=AP_DUAL_CP).
+/// Ignores 0-byte boolean flags (e.g. `qcom,battery_charger/oplus,voocphy_support`) and falls back
+/// to bounded recursive DT scan for non-standard parent/overlay paths.
+pub fn probe_voocphy_support_from_dt(env: &SysEnv) -> Option<u32> {
+    let parse_mode = |p: &Path| parse_fdt_u32_be(p).filter(|v| (1..=3).contains(v));
+    for rel in [
+        "soc/oplus,vooc/oplus,voocphy_support",
+        "oplus,vooc/oplus,voocphy_support",
+    ] {
+        if let Some(v) = parse_mode(&env.dt_root.join(rel)) {
+            return Some(v);
+        }
+    }
+    if env.dt_root.is_dir() {
+        return find_dt_prop_matching(&env.dt_root, "oplus,voocphy_support", 4, &parse_mode);
+    }
+    None
+}
+
+fn cached_dt_voocphy_support(env: &SysEnv) -> Option<u32> {
+    let cache = env.voocphy_support_cache_file();
+    if let Some(raw) = read_trimmed(&cache) {
+        if let Some(v) = parse_i64_strict(&raw) {
+            if (1..=3).contains(&v) {
+                return Some(v as u32);
+            }
+        }
+    }
+    if let Some(v) = probe_voocphy_support_from_dt(env) {
+        let _ = write_atomic(&cache, &format!("{}\n", v), 0o644, false);
+        return Some(v);
+    }
+    None
+}
+
+/// Classify VOOCPHY architecture as `(is_ap_voocphy, known_adsp)`:
+/// - DT `2 | 3` -> `(true, false)`
+/// - DT `1`     -> `(false, true)` (fail-closed ADSP; runtime `svooc_stat` cannot override)
+/// - DT absent  -> falls back to kernel `svooc_stat` (`curr_ok == 1 && ap_seen > 0`), with `known_adsp = false`.
+pub fn detect_voocphy_mode(env: &SysEnv) -> (bool, bool) {
+    if let Some(v) = cached_dt_voocphy_support(env) {
+        return (v == 2 || v == 3, v == 1);
+    }
+    if let Some(st) = crate::control::thresholds::read_svooc_stat(env) {
+        if st.curr_ok && st.ap_seen > 0 {
+            return (true, false);
+        }
+    }
+    (false, false)
+}
+
+#[cfg(test)]
+pub fn detect_ap_voocphy(env: &SysEnv) -> bool {
+    detect_voocphy_mode(env).0
 }
 
 /// Probe authoritative 1S/2S cell series count from Device Tree `oplus,batt_num` (big-endian u32),
@@ -652,13 +751,12 @@ pub fn probe_cell_series_from_dt(env: &SysEnv) -> Option<(u8, PathBuf)> {
         }
     }
     if env.dt_root.is_dir() {
-        if let Some(found) = find_dt_prop_bounded(&env.dt_root, "oplus,batt_num", 5) {
-            if let Some(v) = parse_fdt_u32_be(&found) {
-                if v == 1 || v == 2 {
-                    return Some((v as u8, found));
-                }
-            }
-        }
+        let parse_series = |p: &Path| {
+            parse_fdt_u32_be(p)
+                .filter(|&v| v == 1 || v == 2)
+                .map(|v| (v as u8, p.to_path_buf()))
+        };
+        return find_dt_prop_matching(&env.dt_root, "oplus,batt_num", 5, &parse_series);
     }
     None
 }
@@ -1208,9 +1306,15 @@ pub fn run_recon(env: &SysEnv) -> String {
             .unwrap_or_else(|| "NA".into())
     ));
     out.push_str(&format!(
-        "pps_no_ladder_clamp_mv={}\n\n",
+        "pps_no_ladder_clamp_mv={}\n",
         dev.pps_no_ladder_clamp.0
     ));
+    out.push_str(&format!(
+        "voocphy_support={}\n",
+        probe_voocphy_support_from_dt(env)
+            .map_or_else(|| "NA".to_string(), |v| v.to_string())
+    ));
+    out.push_str(&format!("svooc_cap_max_ma={}\n\n", dev.svooc_cap_max().0));
 
     out.push_str("[PATHS]\n");
     out.push_str(&format!("vot_dir={}\n", env.vot_dir.display()));
@@ -1267,7 +1371,7 @@ pub fn run_recon(env: &SysEnv) -> String {
         "selected_ko={:?}\n",
         select_ko_for_kernel(&env.mod_dir, &osrel)
     ));
-    for p in &["puc_stat", "full_stat", "warm_stat", "pdo_stat"] {
+    for p in &["puc_stat", "full_stat", "warm_stat", "pdo_stat", "svooc_stat"] {
         let v = read_trimmed(&env.cvchg_param_dir.join(p)).unwrap_or_else(|| "NA".into());
         out.push_str(&format!("{}={}\n", p, v));
     }

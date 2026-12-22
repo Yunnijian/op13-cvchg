@@ -43,7 +43,8 @@ pub use engine::{
 };
 #[cfg(test)]
 pub use engine::{
-    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage, FAILSAFE_MAX_TRIPS,
+    compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage,
+    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS,
 };
 #[cfg(test)]
 pub use pid::{
@@ -51,24 +52,26 @@ pub use pid::{
     HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
     LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
+pub use proto::CurrentActuator;
 #[cfg(test)]
 pub use proto::{
     compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, PPS_HOLD_MAX_MS,
     PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
 };
 #[cfg(test)]
-pub use thermal::{thermal_anti_windup_margin, ThermalInput, ThermalState};
+pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
 pub use thresholds::{
-    effective_temp_bounds, file_meta_sig, parse_warm_stat, read_effective_temp_bounds,
-    read_kernel_safety, read_warm_stat,
+    effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
+    read_effective_temp_bounds, read_kernel_safety, read_svooc_stat, read_tfg_stat, read_warm_stat,
 };
 #[cfg(test)]
 pub use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
-    effective_temp_bounds_for_proto, eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook,
-    parse_kernel_safety_votes, should_conservative_engage, timer_reset_floor,
-    timer_reset_peak_drop_req, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyShadowTracker, SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV,
+    effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
+    ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_tfg_stat,
+    should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req, EffThresholds,
+    FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
+    SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV,
 };
 
 use proto::FastProto as ActiveProto;
@@ -184,6 +187,10 @@ fn clear_vot_pair(env: &SysEnv, node: &str) -> bool {
     vset(env, &dir.join("force_active"), "0") && vset(env, &dir.join("force_val"), "0")
 }
 
+fn vot_force_active_is_on(env: &SysEnv, node: &str) -> bool {
+    read_trimmed(&env.vot_dir.join(node).join("force_active")).as_deref() == Some("1")
+}
+
 fn sync_bool_hook(env: &SysEnv, name: &str, want: bool, cached: &mut bool, tag: &str) {
     let path = env.cvchg_param_dir.join(name);
     if !path.exists() {
@@ -208,6 +215,7 @@ fn sync_bool_hook(env: &SysEnv, name: &str, want: bool, cached: &mut bool, tag: 
 struct HwReconciler {
     initialized: bool,
     active_proto: Option<ActiveProto>,
+    adsp_assist_active: bool,
     forces_applied: bool,
     chg_disabled: bool,
     last_hw_ma: i64,
@@ -219,12 +227,47 @@ struct HwReconciler {
     ladder_on: bool,
     warm_on: bool,
     pdo_on: bool,
+    svooc_full_on: bool,
+    svooc_warm_on: bool,
     shell_inject_val: Option<i64>,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
 }
 
 impl HwReconciler {
+    fn sync_proto_switches(&mut self, env: &SysEnv, want: (u8, u8, u8, u8), force: bool) {
+        if force || self.last_proto_switches != Some(want) {
+            let _ = sync_protocol_disables(env, want.0, want.1, want.2);
+            let _ = sync_plc_force_buck(env, want.3 == 1);
+            self.last_proto_switches = Some(want);
+        }
+    }
+
+    fn write_votable_curr(
+        &mut self,
+        env: &SysEnv,
+        engine: &mut ControlEngine,
+        node: &str,
+        bus_ma: i64,
+        force_write: bool,
+        skip_if_unchanged_active: bool,
+    ) -> bool {
+        let skip = skip_if_unchanged_active
+            && !force_write
+            && bus_ma == self.last_hw_ma
+            && (env.dry_run || vot_force_active_is_on(env, node));
+        if !skip && (force_write || bus_ma != self.last_hw_ma) {
+            let val = bus_ma / engine.cfg.votable_div.max(1);
+            if !set_vot_pair(env, node, &val.to_string(), "1") {
+                log_line(&format!("WRITE_FAIL {} val={}", node, val));
+                engine.mark_write_fail();
+                return false;
+            }
+            self.last_hw_ma = bus_ma;
+        }
+        true
+    }
+
     fn clear_hooks(&mut self, env: &SysEnv) {
         clear_kernel_hooks(env);
         shell_temp_inject_clear(env);
@@ -232,6 +275,8 @@ impl HwReconciler {
         self.ladder_on = false;
         self.warm_on = false;
         self.pdo_on = false;
+        self.svooc_full_on = false;
+        self.svooc_warm_on = false;
         self.shell_inject_val = None;
     }
 
@@ -285,6 +330,20 @@ impl HwReconciler {
 
         sync_bool_hook(env, "warm_hook", h.warm, &mut self.warm_on, "WARM_HOOK");
         sync_bool_hook(env, "pdo_hook", h.pdo, &mut self.pdo_on, "PDO_HOOK");
+        sync_bool_hook(
+            env,
+            "svooc_full_hook",
+            h.svooc_full,
+            &mut self.svooc_full_on,
+            "SVOOC_FULL_HOOK",
+        );
+        sync_bool_hook(
+            env,
+            "svooc_warm_hook",
+            h.svooc_warm,
+            &mut self.svooc_warm_on,
+            "SVOOC_WARM_HOOK",
+        );
 
         if let Some(val) = h.shell_inject_val {
             if self.shell_inject_val != Some(val) || !shell_temp_inject_active(env) {
@@ -341,6 +400,7 @@ impl HwReconciler {
                 let need_release = !self.initialized
                     || self.forces_applied
                     || self.active_proto.is_some()
+                    || self.adsp_assist_active
                     || (clear_proto_disables && self.last_proto_switches.is_some());
                 if need_release {
                     self.clear_hooks(env);
@@ -358,42 +418,102 @@ impl HwReconciler {
                     }
                     let _ = fs::remove_file(env.thermal_file());
                     self.active_proto = None;
+                    self.adsp_assist_active = false;
                     self.forces_applied = false;
                     self.last_hw_ma = -1;
                     self.last_force_check_ms = 0;
                 }
                 if hw.apply_proto_switches {
-                    if need_release || self.last_proto_switches != Some(want_switches) {
-                        let _ = sync_protocol_disables(env, want_switches.0, want_switches.1, want_switches.2);
-                        let _ = sync_plc_force_buck(env, want_switches.3 == 1);
-                        self.last_proto_switches = Some(want_switches);
-                    }
+                    self.sync_proto_switches(env, want_switches, need_release);
                 } else {
                     let _ = sync_plc_force_buck(env, false);
                 }
             }
+            ControlOut::AdspAssist { vooc_curr_ma } => {
+                // Transitioning from Active UFCS/PPS/AP-SVOOC: clear FV_MAX/GAUGE_UPDATE & active curr first
+                if self.active_proto.is_some() || self.forces_applied {
+                    self.clear_hooks(env);
+                    clear_control_forces(env, self.chg_disabled);
+                    self.active_proto = None;
+                    self.forces_applied = false;
+                    self.last_hw_ma = -1;
+                    self.last_force_check_ms = 0;
+                }
+                if !env.dry_run
+                    && self.adsp_assist_active
+                    && now_t.saturating_sub(self.last_force_check_ms) >= 5000
+                {
+                    self.last_force_check_ms = now_t;
+                    if !vot_force_active_is_on(env, "COOL_DOWN")
+                        || !vot_force_active_is_on(env, "VOOC_CURR")
+                    {
+                        self.adsp_assist_active = false;
+                        self.last_hw_ma = -1;
+                    }
+                }
+                let entering = !self.adsp_assist_active;
+                if entering {
+                    if !set_vot_pair(env, "COOL_DOWN", "0", "1") {
+                        engine.mark_write_fail();
+                        return;
+                    }
+                    self.adsp_assist_active = true;
+                    self.last_force_check_ms = now_t;
+                }
+                self.sync_proto_switches(env, want_switches, entering);
+                if !self.write_votable_curr(env, engine, "VOOC_CURR", vooc_curr_ma, entering, false)
+                {
+                    return;
+                }
+            }
             ControlOut::Active { proto, bus_ma, mut force_write } => {
-                // Direct protocol switch: clear previous protocol's *_CURR node first
+                if self.adsp_assist_active {
+                    let _ = clear_vot_pair(env, "VOOC_CURR");
+                    self.adsp_assist_active = false;
+                    self.last_hw_ma = -1;
+                    force_write = true;
+                }
+                let act = proto.current_actuator();
+                // Direct protocol switch: clear previous protocol's current actuator first
                 if let Some(prev) = self.active_proto {
                     if prev != proto {
-                        if !clear_vot_pair(env, prev.votable_node()) {
-                            engine.mark_write_fail();
+                        match prev.current_actuator() {
+                            CurrentActuator::KernelParam(param) => {
+                                let _ = cv_set(env, param, "0");
+                            }
+                            CurrentActuator::Votable(node) => {
+                                if !clear_vot_pair(env, node) {
+                                    engine.mark_write_fail();
+                                }
+                            }
                         }
                         self.last_hw_ma = -1;
                         force_write = true;
                     }
                 }
-                // Periodic 5s hardware force-active integrity watchdog
+                // Periodic 5s hardware integrity watchdog
                 if !env.dry_run
                     && self.forces_applied
                     && now_t.saturating_sub(self.last_force_check_ms) >= 5000
                 {
                     self.last_force_check_ms = now_t;
-                    let ok = |n: &str| {
-                        read_trimmed(&env.vot_dir.join(n).join("force_active")).as_deref() == Some("1")
+                    let curr_ok = match act {
+                        CurrentActuator::KernelParam(param) => {
+                            let exp = bus_ma.to_string();
+                            read_trimmed(&env.cvchg_param_dir.join(param)).as_deref()
+                                == Some(exp.as_str())
+                        }
+                        CurrentActuator::Votable(node) => vot_force_active_is_on(env, node),
                     };
-                    if !ok(proto.votable_node()) || !ok("COOL_DOWN") || !ok("FV_MAX") {
-                        log_line(&format!("FORCE_REARM {} -> re-apply target={}", proto.votable_node(), bus_ma));
+                    if !curr_ok
+                        || !vot_force_active_is_on(env, "COOL_DOWN")
+                        || !vot_force_active_is_on(env, "FV_MAX")
+                    {
+                        log_line(&format!(
+                            "FORCE_REARM {} -> re-apply target={}",
+                            act.name(),
+                            bus_ma
+                        ));
                         self.forces_applied = false;
                         self.last_hw_ma = -1;
                         force_write = true;
@@ -401,14 +521,14 @@ impl HwReconciler {
                 }
 
                 // Apply or hot-update COOL_DOWN / FV_MAX / GAUGE_UPDATE / protocol switches
-                if !self.forces_applied {
+                let entering = !self.forces_applied;
+                if entering {
                     let mut ok = set_vot_pair(env, "COOL_DOWN", "0", "1")
                         && set_vot_pair(env, "FV_MAX", &hw.fv_target.to_string(), "1");
                     if engine.caps.has_gauge_update {
                         ok &= set_vot_pair(env, "GAUGE_UPDATE", &hw.gauge_rate.to_string(), "1");
                     }
-                    let _ = sync_protocol_disables(env, want_switches.0, want_switches.1, want_switches.2);
-                    let _ = sync_plc_force_buck(env, want_switches.3 == 1);
+                    self.sync_proto_switches(env, want_switches, true);
                     if !ok {
                         engine.mark_write_fail();
                         return;
@@ -416,7 +536,6 @@ impl HwReconciler {
                     self.forces_applied = true;
                     self.last_fv = hw.fv_target;
                     self.last_gauge = hw.gauge_rate;
-                    self.last_proto_switches = Some(want_switches);
                     self.last_force_check_ms = now_t;
                 } else {
                     if hw.fv_target != self.last_fv {
@@ -435,27 +554,41 @@ impl HwReconciler {
                             engine.mark_write_fail();
                         }
                     }
-                    if self.last_proto_switches != Some(want_switches) {
-                        let _ = sync_protocol_disables(env, want_switches.0, want_switches.1, want_switches.2);
-                        let _ = sync_plc_force_buck(env, want_switches.3 == 1);
-                        self.last_proto_switches = Some(want_switches);
-                    }
+                    self.sync_proto_switches(env, want_switches, false);
                 }
 
-                // Write quantized bus current (with UFCS 50mA anti-ADSP-race dedup)
-                let skip_ufcs = proto == ActiveProto::Ufcs
-                    && !force_write
-                    && bus_ma == self.last_hw_ma
-                    && (env.dry_run
-                        || read_trimmed(&env.vot_dir.join("UFCS_CURR/force_active")).as_deref() == Some("1"));
-                if !skip_ufcs && (force_write || bus_ma != self.last_hw_ma) {
-                    let val = bus_ma / engine.cfg.votable_div.max(1);
-                    if !set_vot_pair(env, proto.votable_node(), &val.to_string(), "1") {
-                        log_line(&format!("WRITE_FAIL chgtype={} val={}", proto.chgtype(), val));
-                        engine.mark_write_fail();
-                        return;
+                // Write quantized bus current via protocol's declared `CurrentActuator`
+                match act {
+                    CurrentActuator::KernelParam(param) => {
+                        if bus_ma < proto.min_active_bus_ma() {
+                            let _ = cv_set(env, param, "0");
+                            self.last_hw_ma = -1;
+                        } else if force_write || bus_ma != self.last_hw_ma {
+                            if !cv_set(env, param, &bus_ma.to_string()) {
+                                log_line(&format!(
+                                    "WRITE_FAIL chgtype={} {}={}",
+                                    proto.chgtype(),
+                                    param,
+                                    bus_ma
+                                ));
+                                engine.mark_write_fail();
+                                return;
+                            }
+                            self.last_hw_ma = bus_ma;
+                        }
                     }
-                    self.last_hw_ma = bus_ma;
+                    CurrentActuator::Votable(node) => {
+                        if !self.write_votable_curr(
+                            env,
+                            engine,
+                            node,
+                            bus_ma,
+                            force_write,
+                            proto == ActiveProto::Ufcs,
+                        ) {
+                            return;
+                        }
+                    }
                 }
                 self.active_proto = Some(proto);
             }
@@ -584,7 +717,7 @@ impl Controller {
         self.handle_events(events);
     }
 
-    fn check_nodes(&mut self) -> bool {
+    pub(crate) fn check_nodes(&mut self) -> bool {
         self.engine.caps = PlatformCaps::probe(&self.env);
         if let Err(reason) = self.engine.caps.check_support(&self.env.vot_dir) {
             log_line(&format!("NODE_CHECK unsupported: {}", reason));
@@ -599,14 +732,15 @@ impl Controller {
             ok
         };
         let core_ok = ["FV_MAX", "COOL_DOWN", "CHG_DISABLE"].iter().all(|v| has_pair(v));
-        let proto_ok = ["UFCS_CURR", "PPS_CURR"]
+        let (any_vot_proto, all_vot_proto_valid) = ["UFCS_CURR", "PPS_CURR"]
             .iter()
             .filter(|v| self.env.vot_dir.join(v).is_dir())
             .fold((false, true), |(any, all), v| {
                 let p = has_pair(v);
                 (any || p, all && p)
             });
-        core_ok && proto_ok.0 && proto_ok.1
+        // Aligned with `PlatformCaps::is_supported()`: allow AP-VOOCPHY-only devices without UFCS/PPS votables.
+        core_ok && (any_vot_proto || self.engine.caps.has_ap_voocphy) && all_vot_proto_valid
     }
 
     fn fetch_valid_batt(&self) -> Option<BatteryLog> {
@@ -634,7 +768,7 @@ impl Controller {
                 read_num_val(&self.env.adp_file),
                 read_num_val(&self.env.cpa_file),
                 if b.charge_type == 15 { read_adapter_imax(&self.env) } else { 0 },
-                if self.engine.caps.supports_proto(b.charge_type) {
+                if ActiveProto::from_chgtype(b.charge_type).is_some() {
                     read_kernel_safety(&self.env, b.charge_type)
                 } else {
                     Default::default()
@@ -646,10 +780,13 @@ impl Controller {
             puc_stat: read_trimmed(&self.env.cvchg_param_dir.join("puc_stat")),
             warm_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("warm_stat")),
             pdo_stat: read_trimmed(&self.env.cvchg_param_dir.join("pdo_stat")),
+            svooc_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("svooc_stat")),
             ladder_hook_on: self.rec.ladder_on,
             full_hook_on: self.rec.full_on,
             warm_hook_on: self.rec.warm_on,
             pdo_hook_on: self.rec.pdo_on,
+            svooc_full_on: self.rec.svooc_full_on,
+            svooc_warm_on: self.rec.svooc_warm_on,
             shell_inject_on: self.rec.shell_inject_val.is_some(),
         });
         TickObs {
@@ -660,6 +797,8 @@ impl Controller {
             cpa_power: cpa,
             adapter_imax: aimax,
             warm_stat: read_warm_stat(&self.env),
+            svooc_stat: read_svooc_stat(&self.env),
+            tfg_stat: read_tfg_stat(&self.env),
             cvchg_loaded: cvchg_loaded(&self.env),
             plc_on,
             plc_status,
@@ -801,7 +940,7 @@ impl Controller {
         let now_t = now_ms();
         self.rec.reconcile(&self.env, &mut self.engine, out.hw, now_t);
         self.handle_events(out.events);
-        if self.engine.is_engaged() {
+        if self.engine.is_engaged() || self.engine.is_adsp_assist() {
             self.write_thermal_file();
         }
         self.write_state_file();
@@ -852,6 +991,7 @@ impl Controller {
             plc_on,
             plc_status,
             warm_stat: read_warm_stat(&self.env),
+            svooc_stat: read_svooc_stat(&self.env),
         });
         self.rec.reconcile(&self.env, &mut self.engine, init_hw, now_ms());
         self.handle_events(init_ev);

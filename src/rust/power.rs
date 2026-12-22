@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Power-to-current cap calculation for UFCS(15) and PPS(8) across Oplus-stack devices.
+// Power-to-current cap calculation for UFCS(15), PPS(8), and AP-VOOCPHY SVOOC(14).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
-use crate::sys::{read_adapter_imax, SysEnv, UFCS_CAP_MAX};
+use crate::sys::{read_adapter_imax, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtoCap {
@@ -40,7 +40,12 @@ pub fn cap_from_power(mw: i64) -> i64 {
     }
 }
 
-pub fn proto_max_cap(chgtype: i64, cap_max: i64, pps_cap_max: i64) -> i64 {
+pub fn proto_max_cap_full(
+    chgtype: i64,
+    cap_max: i64,
+    pps_cap_max: i64,
+    svooc_cap_max: i64,
+) -> i64 {
     let mut m = if cap_max > 0 { cap_max } else { UFCS_CAP_MAX };
     let pps_m = if pps_cap_max > 0 { pps_cap_max } else { 5000 };
     match chgtype {
@@ -50,24 +55,35 @@ pub fn proto_max_cap(chgtype: i64, cap_max: i64, pps_cap_max: i64) -> i64 {
         15 => {
             m = m.min(UFCS_CAP_MAX);
         }
+        14 => {
+            let sv_m = if svooc_cap_max > 0 {
+                svooc_cap_max
+            } else {
+                m
+            };
+            m = sv_m.min(SVOOC_CAP_MAX_LIMIT);
+        }
         _ => {}
     }
     m
 }
 
-/// Compute effective 11V-bus current cap for the active protocol.
+/// Compute effective 11V-bus current cap for the active protocol (UFCS/PPS/SVOOC).
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
 /// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters)
 /// and hard-caps at UFCS_CAP_MAX (13700 mA).
-pub fn cap_for_proto_with_imax(
+/// Guardrail for SVOOC(14): uses `svooc_cap_max` (decoupled from low-UFCS `cap_max`),
+/// hard-caps at SVOOC_CAP_MAX_LIMIT (12700 mA), and quantizes to 100 mA wire steps.
+pub fn cap_for_proto_full(
     chgtype: i64,
     adp_mw: i64,
     cpa_mw: i64,
     cap_max: i64,
     pps_cap_max: i64,
+    svooc_cap_max: i64,
     adapter_imax: i64,
 ) -> Option<ProtoCap> {
-    let max_cap_ma = proto_max_cap(chgtype, cap_max, pps_cap_max);
+    let max_cap_ma = proto_max_cap_full(chgtype, cap_max, pps_cap_max, svooc_cap_max);
     if adp_mw <= 0 || cpa_mw <= 0 {
         return None;
     }
@@ -87,6 +103,13 @@ pub fn cap_for_proto_with_imax(
         if cap > UFCS_CAP_MAX {
             cap = UFCS_CAP_MAX;
         }
+    } else if chgtype == 14 {
+        if cap > SVOOC_CAP_MAX_LIMIT {
+            cap = SVOOC_CAP_MAX_LIMIT;
+        }
+        if cap >= 300 {
+            cap = (cap / 100) * 100;
+        }
     }
     if cap > 0 {
         Some(ProtoCap {
@@ -99,6 +122,18 @@ pub fn cap_for_proto_with_imax(
     }
 }
 
+#[cfg(test)]
+pub fn cap_for_proto_with_imax(
+    chgtype: i64,
+    adp_mw: i64,
+    cpa_mw: i64,
+    cap_max: i64,
+    pps_cap_max: i64,
+    adapter_imax: i64,
+) -> Option<ProtoCap> {
+    cap_for_proto_full(chgtype, adp_mw, cpa_mw, cap_max, pps_cap_max, 0, adapter_imax)
+}
+
 pub fn cap_for_proto(
     env: &SysEnv,
     chgtype: i64,
@@ -106,11 +141,20 @@ pub fn cap_for_proto(
     cpa_mw: i64,
     cap_max: i64,
     pps_cap_max: i64,
+    svooc_cap_max: i64,
 ) -> Option<ProtoCap> {
     let aimax = if chgtype == 15 {
         read_adapter_imax(env)
     } else {
         0
     };
-    cap_for_proto_with_imax(chgtype, adp_mw, cpa_mw, cap_max, pps_cap_max, aimax)
+    cap_for_proto_full(
+        chgtype,
+        adp_mw,
+        cpa_mw,
+        cap_max,
+        pps_cap_max,
+        svooc_cap_max,
+        aimax,
+    )
 }

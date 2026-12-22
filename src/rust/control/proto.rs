@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// First-class fast-charging protocol strategy (`FastProto::Pps` / `FastProto::Ufcs`).
-// Owns every protocol-specific rule: VBUS thresholds, UFCS 50mA quantization, coarse ramp curve,
-// overvolt pullback floor, PPS ±40mV/500ms step-aware envelope, and PPS bounded hold timers.
+// First-class fast-charging protocol strategy (`FastProto::Pps` / `FastProto::Ufcs` / `FastProto::Svooc`).
+// Owns every protocol-specific rule: current actuator channel, VBUS thresholds, hardware quantization,
+// polling cadence, coarse ramp curve, overvolt pullback floor, and PPS ±40mV/500ms step-aware envelope.
 
 use crate::control::pid::{
     GaugeTracker, RegInput, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
@@ -16,17 +16,37 @@ pub const PPS_PRE_WARN_TIGHT_MARGIN_MV: i64 = 30;
 pub const PPS_HOLD_MAX_MS: u64 = 2500;
 pub const PPS_RAMP_SETTLE_MS: u64 = 2000;
 
+/// Hardware current-control channel for an active fast-charging protocol.
+/// Decouples `HwReconciler` from protocol-specific branching (`Votable` vs kernel module param).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurrentActuator {
+    /// `/proc/oplus-votable/<node>/force_{val,active}` (`UFCS_CURR` / `PPS_CURR`).
+    Votable(&'static str),
+    /// `/sys/module/cvchg/parameters/<param>` (`svooc_ibus_ma`, 0=passthrough, 300..=12700 mA).
+    KernelParam(&'static str),
+}
+
+impl CurrentActuator {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Votable(n) | Self::KernelParam(n) => n,
+        }
+    }
+}
+
 /// Supported direct high-voltage fast-charging protocols managed by `cvchg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastProto {
     Pps,
     Ufcs,
+    Svooc,
 }
 
 impl FastProto {
     pub const fn from_chgtype(chgtype: i64) -> Option<Self> {
         match chgtype {
             8 => Some(Self::Pps),
+            14 => Some(Self::Svooc),
             15 => Some(Self::Ufcs),
             _ => None,
         }
@@ -35,32 +55,78 @@ impl FastProto {
     pub const fn chgtype(self) -> i64 {
         match self {
             Self::Pps => 8,
+            Self::Svooc => 14,
             Self::Ufcs => 15,
         }
     }
 
+    /// Votable node hosting OEM safety voters (`BTB_TEMP_OVER`, `BAD_SUBBOARD`, etc.).
     pub const fn votable_node(self) -> &'static str {
         match self {
             Self::Pps => "PPS_CURR",
+            Self::Svooc => "VOOC_CURR",
             Self::Ufcs => "UFCS_CURR",
+        }
+    }
+
+    /// Authoritative current write channel used by `HwReconciler`.
+    pub const fn current_actuator(self) -> CurrentActuator {
+        match self {
+            Self::Pps => CurrentActuator::Votable("PPS_CURR"),
+            Self::Ufcs => CurrentActuator::Votable("UFCS_CURR"),
+            Self::Svooc => CurrentActuator::KernelParam("svooc_ibus_ma"),
+        }
+    }
+
+    /// Minimum bus current (mA) representable while remaining `Active`.
+    /// For SVOOC `svooc_ibus_ma`, `0` means passthrough release and `1..299` returns `-EINVAL`,
+    /// so any target below `300` (e.g. `KernelSafety` hard-stop `0`) must release to stock.
+    pub const fn min_active_bus_ma(self) -> i64 {
+        match self {
+            Self::Svooc => 300,
+            Self::Pps | Self::Ufcs => 0,
+        }
+    }
+
+    /// Protocol-aware control loop polling cadence (ms).
+    /// AP VOOCPHY dispatches `svooc_ibus_ma` on the accelerated 500ms `ap_event` cadence, so polling
+    /// faster than 500ms in CV adds wakeups without hardware effect.
+    pub const fn cv_poll_ms(self, vbat_mv: i64, eff: &EffThresholds) -> u64 {
+        match self {
+            Self::Svooc => {
+                if vbat_mv >= eff.warn {
+                    500
+                } else {
+                    1000
+                }
+            }
+            Self::Pps | Self::Ufcs => {
+                if vbat_mv >= eff.stop {
+                    200
+                } else if vbat_mv >= eff.warn {
+                    500
+                } else {
+                    1000
+                }
+            }
         }
     }
 
     pub const fn high_v_mv(self) -> i64 {
         match self {
             Self::Pps => 5500,
-            Self::Ufcs => 6500,
+            Self::Ufcs | Self::Svooc => 6500,
         }
     }
 
     pub const fn is_bus_drop_vbus(self, vbus_mv: i64, saw_high_v: bool) -> bool {
         match self {
             Self::Pps => vbus_mv < 5500,
-            Self::Ufcs => vbus_mv < 6000 && saw_high_v,
+            Self::Ufcs | Self::Svooc => vbus_mv < 6000 && saw_high_v,
         }
     }
 
-    /// Quantize bus current to protocol hardware granularity (UFCS: 50mA; PPS: 1mA).
+    /// Quantize bus current to protocol hardware granularity (UFCS: 50mA; SVOOC: 100mA; PPS: 1mA).
     pub const fn quantize_current(
         self,
         raw_ma: i64,
@@ -76,12 +142,20 @@ impl FastProto {
             Self::Ufcs if ma > 0 => {
                 let mut min_u = if cv_only { 300 } else { 500 };
                 if eff_cap > 0 && min_u > eff_cap {
-                    min_u = eff_cap;
+                    min_u = (eff_cap / 50) * 50;
                 }
                 ma = (ma / 50) * 50;
                 if ma < min_u { min_u } else { ma }
             }
-            Self::Ufcs => 0,
+            Self::Svooc if ma > 0 => {
+                let mut min_u = if cv_only { 300 } else { 500 };
+                if eff_cap > 0 && min_u > eff_cap {
+                    min_u = (eff_cap / 100) * 100;
+                }
+                ma = (ma / 100) * 100;
+                if ma < min_u { min_u } else { ma }
+            }
+            Self::Ufcs | Self::Svooc => 0,
         }
     }
 
@@ -98,7 +172,7 @@ impl FastProto {
                 (ibat_ibus.0 + 500).clamp(1200, 2000)
             }
             Self::Pps => 1500,
-            Self::Ufcs => 2000,
+            Self::Ufcs | Self::Svooc => 2000,
         }
     }
 
@@ -123,7 +197,7 @@ impl FastProto {
                 };
                 cur_target.min(cut)
             }
-            Self::Ufcs => {
+            Self::Ufcs | Self::Svooc => {
                 let mut cut = derate_floor_ma;
                 if !discharging && ibat_ibus > 600 {
                     cut = cut.min(ibat_ibus - 600);
@@ -147,6 +221,7 @@ impl FastProto {
                 next_curr.min(ibat_ibus.0 - 250)
             }
             Self::Ufcs if last_written.0 >= 350 => next_curr.min(last_written.0 - 50),
+            Self::Svooc if last_written.0 >= 400 => next_curr.min(last_written.0 - 100),
             _ => next_curr,
         }
     }
@@ -176,7 +251,7 @@ impl FastProto {
                     return None;
                 }
             }
-            Self::Ufcs => {
+            Self::Ufcs | Self::Svooc => {
                 if vbat < inp.eff.setpoint - 120 {
                     base
                 } else if vbat < inp.eff.warn {

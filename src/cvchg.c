@@ -127,6 +127,20 @@ static inline bool kaddr_valid(unsigned long p)
 	return p >= KADDR_MIN && p < KADDR_MAX;
 }
 
+/* 通用纯内联 IRQ 自旋锁（零新增导出符号，供 puc / warm / svooc 共用） */
+static inline void cv_irq_lock(atomic_t *lockv, unsigned long *flags)
+{
+	local_irq_save(*flags);
+	while (atomic_cmpxchg_acquire(lockv, 0, 1) != 0)
+		cpu_relax();
+}
+
+static inline void cv_irq_unlock(atomic_t *lockv, unsigned long flags)
+{
+	atomic_set_release(lockv, 0);
+	local_irq_restore(flags);
+}
+
 static bool kname_eq(const char *p, const char *lit, int len)
 {
 	int i;
@@ -147,21 +161,42 @@ static int puc_rd(void *dst, const void *src, size_t n);
 static unsigned long puc_rd_u64(const void *src);
 static u32 puc_rd_u32(const void *src);
 
-/* 严格校验 votable->name，仅放行 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW */
-static bool vote_target_votable(unsigned long votable)
+/* 读取并校验 votable->name（+0x0，见 oplus_chg_v2 votable_name(): ldr x0, [x0]） */
+static const char *vote_read_name(unsigned long votable)
 {
 	unsigned long name_ptr;
 
 	if (!kaddr_valid(votable) || (votable & 7))
-		return false;
-	/* votable->name 在 +0x0（见 oplus_chg_v2 votable_name(): ldr x0, [x0]）*/
+		return NULL;
 	name_ptr = puc_rd_u64((const void *)votable);
-	if (!kaddr_valid(name_ptr))
+	return kaddr_valid(name_ptr) ? (const char *)name_ptr : NULL;
+}
+
+/* 严格校验 votable->name，仅放行 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW */
+static bool vote_target_votable(unsigned long votable)
+{
+	const char *name = vote_read_name(votable);
+
+	if (!name)
 		return false;
-	return kname_eq((const char *)name_ptr, "PPS_DISABLE", 12) ||
-	       kname_eq((const char *)name_ptr, "PPS_NOT_ALLOW", 14) ||
-	       kname_eq((const char *)name_ptr, "UFCS_DISABLE", 13) ||
-	       kname_eq((const char *)name_ptr, "UFCS_NOT_ALLOW", 15);
+	return kname_eq(name, "PPS_DISABLE", 12) ||
+	       kname_eq(name, "PPS_NOT_ALLOW", 14) ||
+	       kname_eq(name, "UFCS_DISABLE", 13) ||
+	       kname_eq(name, "UFCS_NOT_ALLOW", 15);
+}
+
+/* SVOOC 专属白名单（仅当 svooc_full_hook=1 时启用，绝不影响 UFCS/PPS 隔离边界） */
+static bool svooc_full_hook;
+static atomic_t svooc_full_blocked = ATOMIC_INIT(0);
+
+static bool vote_target_vooc_votable(unsigned long votable)
+{
+	const char *name = vote_read_name(votable);
+
+	if (!name)
+		return false;
+	return kname_eq(name, "VOOC_DISABLE", 13) ||
+	       kname_eq(name, "VOOC_NOT_ALLOW", 15);
 }
 
 #ifdef CVCHG_ENABLE_UFCS_PROBE
@@ -218,45 +253,47 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	const char *client = (const char *)regs->regs[1];	/* x1 = client name */
 	unsigned long votable = (unsigned long)regs->regs[0];	/* x0 = votable */
+	bool fh = READ_ONCE(full_hook);
+	bool sfh = READ_ONCE(svooc_full_hook);
 
 #ifdef CVCHG_ENABLE_UFCS_PROBE
 	if (READ_ONCE(ufcs_probe))
 		ufcs_probe_vote(votable, client, (u32)regs->regs[2], (u32)regs->regs[3]);
 #endif
 
-	if (!READ_ONCE(full_hook))
+	if (!fh && !sfh)
 		return 0;
 
-	atomic_inc(&full_seen);
+	if (fh) {
+		bool is_full, is_cw;
 
-	if (kname_eq(client, "CHG_FULL_VOTER", 15)) {
-		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
-			regs->regs[2] = 0;			/* en = 0 */
+		atomic_inc(&full_seen);
+		is_full = kname_eq(client, "CHG_FULL_VOTER", 15);
+		is_cw   = !is_full && (kname_eq(client, "CHG_FULL_COOL_VOTER", 20) ||
+				       kname_eq(client, "CHG_FULL_WARM_VOTER", 20));
+		if ((is_full || is_cw) && ((u32)regs->regs[2] & 1u) &&
+		    vote_target_votable(votable)) {
+			regs->regs[2] = 0;		/* en = 0（明确撤票，防 VOTE_MIN 副效应）*/
+			if (is_cw)
+				regs->regs[3] = 0;	/* COOL/WARM 同步清 val=0，防锁死 NOT_ALLOW */
 			atomic_inc(&full_blocked);
 			if (READ_ONCE(full_debug))
-				pr_info("cvchg: block CHG_FULL_VOTER (en->0)\n");
+				pr_info("cvchg: block %s (en->0%s)\n",
+					client, is_cw ? " val->0" : "");
+			return 0;
 		}
-		return 0;
 	}
 
-	if (kname_eq(client, "CHG_FULL_COOL_VOTER", 20)) {
-		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
-			regs->regs[2] = 0;			/* en = 0（明确撤票，防 VOTE_MIN 副效应）*/
-			regs->regs[3] = 0;			/* val = 0（同步清值）*/
-			atomic_inc(&full_blocked);
+	if (sfh && ((u32)regs->regs[2] & 1u)) {
+		if ((kname_eq(client, "CHG_FULL_VOTER", 15) ||
+		     kname_eq(client, "CHG_FULL_COOL_VOTER", 20) ||
+		     kname_eq(client, "WARM_FULL_VOTER", 16)) &&
+		    vote_target_vooc_votable(votable)) {
+			regs->regs[2] = 0;
+			regs->regs[3] = 0;
+			atomic_inc(&svooc_full_blocked);
 			if (READ_ONCE(full_debug))
-				pr_info("cvchg: block CHG_FULL_COOL_VOTER (en->0 val->0)\n");
-		}
-		return 0;
-	}
-
-	if (kname_eq(client, "CHG_FULL_WARM_VOTER", 20)) {
-		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
-			regs->regs[2] = 0;			/* en = 0（明确撤票，防 44.5℃ 锁死 UFCS_NOT_ALLOW）*/
-			regs->regs[3] = 0;			/* val = 0（同步清值）*/
-			atomic_inc(&full_blocked);
-			if (READ_ONCE(full_debug))
-				pr_info("cvchg: block CHG_FULL_WARM_VOTER (en->0 val->0)\n");
+				pr_info("cvchg: block SVOOC %s (en->0 val->0)\n", client);
 		}
 	}
 	return 0;
@@ -577,18 +614,8 @@ static int puc_saved_n; /* 仅在 puc_lock 保护下读写 */
  *   target_vbat 写回对多核完全可见，杜绝撕裂读与关钩子 TOCTOU。*/
 static atomic_t puc_lockv = ATOMIC_INIT(0);
 
-static inline void puc_lock(unsigned long *flags)
-{
-	local_irq_save(*flags);
-	while (atomic_cmpxchg_acquire(&puc_lockv, 0, 1) != 0)
-		cpu_relax();
-}
-
-static inline void puc_unlock(unsigned long flags)
-{
-	atomic_set_release(&puc_lockv, 0);
-	local_irq_restore(flags);
-}
+static inline void puc_lock(unsigned long *flags)   { cv_irq_lock(&puc_lockv, flags); }
+static inline void puc_unlock(unsigned long flags)  { cv_irq_unlock(&puc_lockv, flags); }
 
 /* 1 = 不可恢复错误（入口序言不符或原值保存表已满），永久停写（fail-closed）；
  * 曲线内容或指针异常仅走 puc_skip 跳过本次，不置 poison。*/
@@ -960,7 +987,7 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *      - PPS ：oplus_pps_charge_allow_check（7/7 存在，重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
  * ==========================================================================*/
-#define WARM_TARGET_TEMP      500	/* 50.0℃上限（当原厂 OVER_HIGH == 500 如天玑 9500 时自适应限幅为 495 = 49.5℃）*/
+#define WARM_TARGET_TEMP      495	/* 全机型/全协议统一 49.5℃ 安全上限（保留原厂 500/510/530 OVER_HIGH 红线，同时保证 35.0℃ 壳温注入满足 |ΔT|<=14.9℃）*/
 #define WARM_SCAN_MAX_INSNS   6144	/* 0x6000B，覆盖高通/天玑 C14~C17 超长 monitor_work（实测最高 4961 条）*/
 #define WARM_SUB10_MAX_INSNS  256	/* 0x400B，覆盖 gauge_update / allow_check */
 #define WARM_MAX_CANDS        16
@@ -968,7 +995,9 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
 enum {
 	WARM_SLOT_UFCS = 0,
 	WARM_SLOT_PPS  = 1,
-	WARM_SLOT_NUM  = 2,
+	WARM_SLOT_VOOC = 2,
+	WARM_SLOT_VPHY = 3,
+	WARM_SLOT_NUM  = 4,
 };
 
 struct warm_slot {
@@ -985,6 +1014,8 @@ struct warm_slot {
 static struct warm_slot warm_slots[WARM_SLOT_NUM] = {
 	[WARM_SLOT_UFCS] = { .tag = "ufcs" },
 	[WARM_SLOT_PPS]  = { .tag = "pps"  },
+	[WARM_SLOT_VOOC] = { .tag = "vooc" },
+	[WARM_SLOT_VPHY] = { .tag = "vphy" },
 };
 
 static atomic_t warm_lockv   = ATOMIC_INIT(0);
@@ -992,18 +1023,8 @@ static atomic_t warm_calls   = ATOMIC_INIT(0);
 static atomic_t warm_patched = ATOMIC_INIT(0);
 static atomic_t warm_skipped = ATOMIC_INIT(0);
 
-static inline void warm_lock(unsigned long *flags)
-{
-	local_irq_save(*flags);
-	while (atomic_cmpxchg_acquire(&warm_lockv, 0, 1) != 0)
-		cpu_relax();
-}
-
-static inline void warm_unlock(unsigned long flags)
-{
-	atomic_set_release(&warm_lockv, 0);
-	local_irq_restore(flags);
-}
+static inline void warm_lock(unsigned long *flags)  { cv_irq_lock(&warm_lockv, flags); }
+static inline void warm_unlock(unsigned long flags) { cv_irq_unlock(&warm_lockv, flags); }
 
 static int warm_hook;   /* 0/1，默认 0，由 cvchg.sh 控制 */
 static int warm_hook_set(const char *val, const struct kernel_param *kp);
@@ -1052,17 +1073,24 @@ static inline bool a64_is_pac_entry(u32 w)
 	return w == 0xD503233Fu || w == 0xD503237Fu;
 }
 
-/* 扫描函数前 24 条指令，收集持有 x0 参数的基址寄存器位图（x0 及 mov xR, x0 别名） */
+/* 扫描函数前 24 条指令，收集持有 x0 参数的基址寄存器位图（x0 及 mov xR, x0 别名；
+ * 兼容 Clang 19+ shrink-wrapping：函数入口非 paciasp 时允许跳过前 12 条内的首个本函数 paciasp） */
 static u32 warm_scan_base_mask(unsigned long fn, int max_n)
 {
 	u32 mask = 1u << 0;
 	int i, lim = max_n < 24 ? max_n : 24;
+	bool saw_pac = a64_is_pac_entry(cv_rd32(fn));
 
 	for (i = 0; i < lim; i++) {
 		u32 w = cv_rd32(fn + (unsigned long)i * 4);
 
-		if (i > 0 && a64_is_pac_entry(w))
+		if (i > 0 && a64_is_pac_entry(w)) {
+			if (!saw_pac && i <= 12) {
+				saw_pac = true;
+				continue;
+			}
 			break;
+		}
 		if ((w & 0xFFFFFFE0u) == 0xAA0003E0u) {
 			u32 rd = w & 0x1Fu;
 
@@ -1073,14 +1101,24 @@ static u32 warm_scan_base_mask(unsigned long fn, int max_n)
 	return mask;
 }
 
-/* 统计函数有效指令数（遇下一函数 paciasp/pacibsp 停止，硬封顶 max_n） */
+/* 统计函数有效指令数（遇下一函数 paciasp/pacibsp 停止，硬封顶 max_n；
+ * 兼容 Clang 19+ shrink-wrapping：跳过前 12 条内延后出现的本函数自身 paciasp） */
 static int warm_fn_insns(unsigned long fn, int max_n)
 {
 	int i;
+	bool saw_pac;
 
+	if (max_n <= 1)
+		return max_n;
+	saw_pac = a64_is_pac_entry(cv_rd32(fn));
 	for (i = 1; i < max_n; i++) {
-		if (a64_is_pac_entry(cv_rd32(fn + (unsigned long)i * 4)))
+		if (a64_is_pac_entry(cv_rd32(fn + (unsigned long)i * 4))) {
+			if (!saw_pac && i <= 12) {
+				saw_pac = true;
+				continue;
+			}
 			return i;
+		}
 	}
 	return max_n;
 }
@@ -1597,7 +1635,8 @@ static bool warm_scan_sub10(unsigned long fn, int *nh_out)
 
 /* 写前对单个协议槽位做四重连续内存值域校验并写目标温度（需已持 warm_lock） */
 static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
-				  unsigned long nh_a, s32 *out_lo, s32 *out_hi,
+				  unsigned long nh_a, unsigned long hi_a,
+				  s32 *out_lo, s32 *out_hi,
 				  s32 *out_def, s32 *out_tgt)
 {
 	s32 v_lo, v_nh, v_hi, v_def, tgt;
@@ -1611,10 +1650,9 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		if (v_lo == -22)
 			v_lo = (s32)puc_rd_u32((const void *)(nh_a - 12));
 		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
-		v_hi  = (s32)puc_rd_u32((const void *)(nh_a + 4));
+		v_hi  = (s32)puc_rd_u32((const void *)hi_a);
 		v_def = (s32)puc_rd_u32((const void *)def_a);
-		/* 保留原厂 OVER_HIGH 过温强杀红线：510/530 机型写 500(50.0℃)；
-		 * 天玑 9500（Find X9 系列 / Ace 6 至尊版）原厂 OVER_HIGH=500，自动限幅写 495(49.5℃)。 */
+		/* 全机型/全协议统一写 495(49.5℃)，保留原厂 500/510/530 OVER_HIGH 过温强杀红线 */
 		tgt = (v_hi > WARM_TARGET_TEMP) ? WARM_TARGET_TEMP : (v_hi - 5);
 
 		/* 四重连续字段指纹校验（fail-closed）：
@@ -1662,12 +1700,12 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 	return 0;
 }
 
-/* 恢复全部已激活协议槽位（调用方必须已持 warm_lock，临界区内禁止 printk） */
-static void warm_restore_all_locked(int *restored, int *skipped)
+/* 恢复指定范围 [start, end) 的已激活协议槽位（调用方必须已持 warm_lock，临界区内禁止 printk） */
+static void warm_restore_range_locked(int start, int end, int *restored, int *skipped)
 {
 	int i, done = 0, skip = 0;
 
-	for (i = 0; i < WARM_SLOT_NUM; i++) {
+	for (i = start; i < end && i < WARM_SLOT_NUM; i++) {
 		struct warm_slot *s = &warm_slots[i];
 		s32 cur_def, cur_nh, tgt;
 
@@ -1691,6 +1729,11 @@ static void warm_restore_all_locked(int *restored, int *skipped)
 	*skipped = skip;
 }
 
+static void warm_restore_all_locked(int *restored, int *skipped)
+{
+	warm_restore_range_locked(0, WARM_SLOT_NUM, restored, skipped);
+}
+
 static void warm_restore_log(int done, int skip)
 {
 	if (skip)
@@ -1710,21 +1753,25 @@ static void warm_restore_all(void)
 	warm_restore_log(done, skip);
 }
 
-static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_off)
+static void warm_handle_gated(int slot_idx, unsigned long base, int nh_off, int def_off,
+			      int hi_off, const int *gate_var)
 {
 	struct warm_slot *s = &warm_slots[slot_idx];
-	unsigned long def_a, nh_a, flags;
+	unsigned long def_a, nh_a, hi_a, flags;
 	s32 v_lo = 0, v_hi = 0, v_def = 0, v_tgt = WARM_TARGET_TEMP;
 	int rc = 0;
 
-	if (!READ_ONCE(warm_hook) || !kaddr_valid(base) || (base & 7))
+	if (!READ_ONCE(*gate_var) || !kaddr_valid(base) || (base & 7))
 		return;
 
 	atomic_inc(&warm_calls);
 
 	def_a = base + (unsigned long)def_off;
 	nh_a  = base + (unsigned long)nh_off;
-	if (!kaddr_valid(def_a) || (def_a & 3) || !kaddr_valid(nh_a) || (nh_a & 3)) {
+	hi_a  = base + (unsigned long)hi_off;
+	if (!kaddr_valid(def_a) || (def_a & 3) ||
+	    !kaddr_valid(nh_a) || (nh_a & 3) ||
+	    !kaddr_valid(hi_a) || (hi_a & 3)) {
 		atomic_inc(&warm_skipped);
 		return;
 	}
@@ -1741,8 +1788,8 @@ static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_of
 	}
 
 	warm_lock(&flags);
-	if (READ_ONCE(warm_hook))
-		rc = warm_apply_slot_locked(s, def_a, nh_a, &v_lo, &v_hi, &v_def, &v_tgt);
+	if (READ_ONCE(*gate_var))
+		rc = warm_apply_slot_locked(s, def_a, nh_a, hi_a, &v_lo, &v_hi, &v_def, &v_tgt);
 	warm_unlock(flags);
 
 	if (rc > 0) {
@@ -1755,6 +1802,11 @@ static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_of
 		if (READ_ONCE(warm_debug))
 			pr_warn("cvchg: warm %s fingerprint skip rc=%d\n", s->tag, rc);
 	}
+}
+
+static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_off)
+{
+	warm_handle_gated(slot_idx, base, nh_off, def_off, nh_off + 4, &warm_hook);
 }
 
 static int warm_ufcs_mon_pre(struct kprobe *kp, struct pt_regs *regs)
@@ -1798,21 +1850,21 @@ static struct kprobe warm_pps_ac_kp = {
 	.pre_handler = warm_pps_ac_pre,
 };
 
-static int warm_hook_set(const char *val, const struct kernel_param *kp)
+/* 通用温区开关切换：对 [start, end) 槽位执行原子重应用或恢复（UFCS/PPS 与 SVOOC 共用） */
+static int warm_hook_set_range(const char *val, int *gate, int start, int end)
 {
 	int v = 0, ret = kstrtoint(val, 0, &v);
 	int i, done = 0, skip = 0, reapplied = 0;
-	bool reapplied_slot[WARM_SLOT_NUM] = { false, false };
-	s32 reapplied_tgt[WARM_SLOT_NUM] = { 0, 0 };
+	bool reapplied_slot[WARM_SLOT_NUM] = { false };
+	s32 reapplied_tgt[WARM_SLOT_NUM] = { 0 };
 	unsigned long flags;
 
 	if (ret)
 		return ret;
 	if (v) {
 		warm_lock(&flags);
-		WRITE_ONCE(warm_hook, 1);
-		/* 已捕获槽位立即就地生效，无需等待下一次 kprobe 触发 */
-		for (i = 0; i < WARM_SLOT_NUM; i++) {
+		WRITE_ONCE(*gate, 1);
+		for (i = start; i < end; i++) {
 			struct warm_slot *s = &warm_slots[i];
 
 			if (s->captured && !s->active) {
@@ -1831,7 +1883,7 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 		warm_unlock(flags);
 		if (reapplied) {
 			atomic_add(reapplied, &warm_patched);
-			for (i = 0; i < WARM_SLOT_NUM; i++) {
+			for (i = start; i < end; i++) {
 				if (reapplied_slot[i])
 					pr_info("cvchg: warm %s re-applied -> %d\n",
 						warm_slots[i].tag, reapplied_tgt[i]);
@@ -1839,12 +1891,17 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 		}
 	} else {
 		warm_lock(&flags);
-		WRITE_ONCE(warm_hook, 0);
-		warm_restore_all_locked(&done, &skip);
+		WRITE_ONCE(*gate, 0);
+		warm_restore_range_locked(start, end, &done, &skip);
 		warm_unlock(flags);
 		warm_restore_log(done, skip);
 	}
 	return 0;
+}
+
+static int warm_hook_set(const char *val, const struct kernel_param *kp)
+{
+	return warm_hook_set_range(val, &warm_hook, 0, WARM_SLOT_VOOC);
 }
 
 static int warm_hook_get(char *buf, const struct kernel_param *kp)
@@ -2420,6 +2477,930 @@ static void __init pdo_init_hook(void)
 	}
 }
 
+/* ============================================================================
+ * 钩子 E：AP VOOCPHY SVOOC 100 mA 细调流、去阶梯、防提前满充退充与双层 WARM 温区解除
+ *
+ * 适用范围：搭载 AP 侧内核 VOOCPHY（oplus,voocphy_support = 2/3，覆盖 ColorOS 14–17 / Linux 6.1–6.18）。
+ * 高通 ADSP VOOCPHY（voocphy_support = 1）运行期不调用 oplus_voocphy_set_fastchg_current，
+ * ap_seen 恒为 0，天然零侵入且由用户态 fail-closed 旁路。
+ *
+ * 三个独立可逆参数（全部默认 0，卸载/关闭原子还原，零新增 GKI 符号）：
+ *   1) svooc_ibus_ma (0 或 300..12700 mA IBUS)：
+ *      - 在 oplus_voocphy_set_fastchg_current 入口按动态解码偏移（兼容 C14/15 3-load 与 C16/17 4-load）
+ *        写入 req = svooc_ibus_ma / 100 至 current_max / ap_curr 并按需清 full_limit / current_pcc；
+ *      - 对 22 款 PCC 策略机型暂存并置 0 pcc_support（off_pcc - 3），避免函数尾部覆写 current_pcc；
+ *      - 当 ap_event 定时槽处于 state==0（回调在途，monitor_base_timer 零竞争窗口）时，将 2000ms(400)
+ *        周期缩短至 500ms(100) 以消除 2.0s ZOH 滞后；关闭/卸载时调大恢复原厂周期（恒无锁安全），
+ *        并原子还原 current_max / ap_curr / pcc_support；
+ *      - 保留 temp_curr（DTBO 峰值）、batt_spec_curr（并联均衡）及 LR 判定的从 CP 3A 故障锁存。
+ *   2) svooc_full_hook (bool)：
+ *      在 oplus_voocphy_set_status_and_notify_ap 将非 safe_event_handle 来源的 0x5a
+ *      (FAST_NOTIFY_FULL) 改写为 0x58 (FAST_NOTIFY_ONGOING)，保留硬件超时、BTB 过温 (0x5d)、
+ *      山寨头 (0x55)、过温 (0x59)、通信/IC 异常 (0x63/0x64)；同步协同 vote_pre 屏蔽
+ *      VOOC_DISABLE / VOOC_NOT_ALLOW 上的满充投票。
+ *   3) svooc_warm_hook (bool)：
+ *      复用 WARM_SLOT_VOOC（oplus_vooc_query_temp_range / C14-15 oplus_vooc_get_temp_range）与
+ *      WARM_SLOT_VPHY（oplus_voocphy_check_fastchg_real_allow），双层协同将 440 -> 495 (49.5℃)，
+ *      关闭/卸载原子还原两槽。
+ * ==========================================================================*/
+#define SVOOC_FAST_AP_PERIOD 100u	/* 100 * 5ms hrtimer = 500ms（原厂 400 = 2000ms）*/
+
+module_param(svooc_full_hook, bool, 0644);
+MODULE_PARM_DESC(svooc_full_hook, "1 = suppress premature SVOOC full exit (0x5a->0x58) on AP VOOCPHY (default 0)");
+
+static bool svooc_debug;
+module_param(svooc_debug, bool, 0644);
+MODULE_PARM_DESC(svooc_debug, "1 = verbose kmsg for SVOOC hooks");
+
+static atomic_t svooc_lockv        = ATOMIC_INIT(0);
+static atomic_t svooc_ap_seen      = ATOMIC_INIT(0);
+static atomic_t svooc_curr_patched = ATOMIC_INIT(0);
+static atomic_t svooc_req_lvl      = ATOMIC_INIT(0);
+
+static inline void svooc_lock(unsigned long *flags)  { cv_irq_lock(&svooc_lockv, flags); }
+static inline void svooc_unlock(unsigned long flags) { cv_irq_unlock(&svooc_lockv, flags); }
+
+/* 动态解码出的 struct oplus_voocphy_manager / oplus_vooc_chip 偏移 */
+static int g_sv_off_expect, g_sv_off_max, g_sv_off_ap, g_sv_off_temp;
+static int g_sv_off_fcl, g_sv_off_pcc, g_sv_off_pcc_en, g_sv_off_ap_slot;
+static int g_vooc_qtr_nh, g_vooc_qtr_def;
+static int g_vphy_ra_nh, g_vphy_ra_hi;
+
+/* 安全辅助函数地址范围（用于 LR 判别从 CP 3A 故障钳流与硬件安全超时） */
+static unsigned long g_sv_intr_s, g_sv_intr_e;
+static unsigned long g_sv_ibus_s, g_sv_ibus_e;
+static unsigned long g_sv_ceh_s,  g_sv_ceh_e;
+static unsigned long g_sv_safe_s, g_sv_safe_e;
+
+static bool svooc_curr_kp_ok, svooc_notify_kp_ok, svooc_reset_kp_ok;
+static bool svooc_warm_kp_ok, svooc_vphy_warm_kp_ok;
+
+/* 运行期会话态（受 svooc_lock 保护） */
+static unsigned long g_sv_chip;
+static u32 g_sv_stock_max;
+static u32 g_sv_stock_ap;
+static u32 g_sv_written_max;
+static u32 g_sv_cp_fault_cap;
+static u8  g_sv_stock_pcc_en;
+static bool g_sv_pcc_bypassed;
+static u32 g_sv_stock_ap_period;
+static bool g_sv_ap_fast_active;
+
+static int svooc_ibus_ma;
+
+static void svooc_restore_state_locked(void)
+{
+	unsigned long chip = g_sv_chip;
+	u32 written = g_sv_written_max;
+
+	if (chip && kaddr_valid(chip) && !(chip & 7)) {
+		if (g_sv_off_max > 0 && g_sv_stock_max > 0 && g_sv_stock_max <= 127 && written > 0) {
+			unsigned long a = chip + (unsigned long)g_sv_off_max;
+
+			if (kaddr_valid(a) && !(a & 3) && puc_rd_u32((const void *)a) == written)
+				WRITE_ONCE(*(u32 *)a, g_sv_stock_max);
+		}
+		if (g_sv_off_ap > 0 && g_sv_stock_ap > 0 && g_sv_stock_ap <= 127 && written > 0) {
+			unsigned long a = chip + (unsigned long)g_sv_off_ap;
+
+			if (kaddr_valid(a) && !(a & 3) && puc_rd_u32((const void *)a) == written)
+				WRITE_ONCE(*(u32 *)a, g_sv_stock_ap);
+		}
+		if (g_sv_pcc_bypassed && g_sv_off_pcc_en > 0 && g_sv_stock_pcc_en == 1) {
+			unsigned long a = chip + (unsigned long)g_sv_off_pcc_en;
+
+			if (kaddr_valid(a) && READ_ONCE(*(const u8 *)a) == 0)
+				WRITE_ONCE(*(u8 *)a, 1);
+		}
+		/* 调大 period (100 -> 400)：运行中 cnt <= 100 < 400，永远不会越界跳过 cmp ==，任意时刻安全 */
+		if (g_sv_ap_fast_active && g_sv_off_ap_slot > 0 &&
+		    g_sv_stock_ap_period >= 200 && g_sv_stock_ap_period <= 1000) {
+			unsigned long per_a = chip + (unsigned long)g_sv_off_ap_slot + 12;
+
+			if (kaddr_valid(per_a) && !(per_a & 3) &&
+			    puc_rd_u32((const void *)per_a) == SVOOC_FAST_AP_PERIOD)
+				WRITE_ONCE(*(u32 *)per_a, g_sv_stock_ap_period);
+		}
+	}
+	g_sv_written_max = 0;
+	g_sv_pcc_bypassed = false;
+	g_sv_ap_fast_active = false;
+	atomic_set(&svooc_req_lvl, 0);
+}
+
+static int svooc_ibus_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+	unsigned long flags;
+
+	if (ret)
+		return ret;
+	if (v != 0 && (v < 300 || v > 12700))
+		return -EINVAL;
+	svooc_lock(&flags);
+	WRITE_ONCE(svooc_ibus_ma, v);
+	if (v == 0)
+		svooc_restore_state_locked();
+	svooc_unlock(flags);
+	return 0;
+}
+
+static int svooc_ibus_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(svooc_ibus_ma));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops svooc_ibus_ops = {
+	.set = svooc_ibus_set,
+	.get = svooc_ibus_get,
+};
+module_param_cb(svooc_ibus_ma, &svooc_ibus_ops, &svooc_ibus_ma, 0644);
+MODULE_PARM_DESC(svooc_ibus_ma, "SVOOC target IBUS in mA (0=passthrough, 300..12700 in 100mA steps)");
+
+static int svooc_warm_hook;
+static int svooc_warm_hook_set(const char *val, const struct kernel_param *kp)
+{
+	return warm_hook_set_range(val, &svooc_warm_hook, WARM_SLOT_VOOC, WARM_SLOT_NUM);
+}
+
+static int svooc_warm_hook_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(svooc_warm_hook));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops svooc_warm_hook_ops = {
+	.set = svooc_warm_hook_set,
+	.get = svooc_warm_hook_get,
+};
+module_param_cb(svooc_warm_hook, &svooc_warm_hook_ops, &svooc_warm_hook, 0644);
+MODULE_PARM_DESC(svooc_warm_hook, "1 = raise SVOOC WARM threshold 44.0->49.5C (vooc+voocphy); 0 = restore (default 0)");
+
+/* 兼容 ColorOS 14/15（3-load：max/ap/temp）与 ColorOS 16/17（4-load：max/ap/fcl/temp + pcc/pcc_en） */
+static bool svooc_scan_set_fastchg_current(unsigned long fn)
+{
+	int n_insns = warm_fn_insns(fn, 512);
+	int chip_reg = -1, off_expect = -1, store_idx = -1;
+	int load_idx[16], load_off[16], n_loads = 0;
+	int near[8], n_near = 0;
+	int off_max, off_ap, off_fcl = 0, off_temp, off_pcc = 0, off_pcc_en = 0;
+	int i, lim;
+
+	if (n_insns < 32)
+		return false;
+
+	lim = n_insns < 64 ? n_insns : 64;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		/* mov xR, x0 (R >= 19) */
+		if ((w & 0xFFE0FFE0u) == 0xAA0003E0u && a64_rm(w) == 0u && a64_rd(w) >= 19u)
+			chip_reg = (int)a64_rd(w);
+		/* ldrb w*, [x0 or x_chip, #off_expect] */
+		if (off_expect < 0 && a64_is_ldrb_uimm(w)) {
+			u32 rn = a64_rn(w);
+			int off = (int)a64_imm12(w);
+
+			if ((rn == 0u || (chip_reg >= 0 && (int)rn == chip_reg)) &&
+			    off >= 0x80 && off <= 0x300)
+				off_expect = off;
+		}
+		if (chip_reg >= 0 && off_expect >= 0) {
+			if (a64_is_ldr_w(w) && (int)a64_rn(w) == chip_reg) {
+				int off = (int)(a64_imm12(w) * 4);
+
+				if (off > off_expect && off <= off_expect + 0x60 && n_loads < 16) {
+					load_idx[n_loads] = i;
+					load_off[n_loads] = off;
+					n_loads++;
+				}
+			}
+			if (a64_is_str_w(w) && (int)a64_rn(w) == chip_reg &&
+			    (int)(a64_imm12(w) * 4) == off_expect) {
+				store_idx = i;
+				break;
+			}
+		}
+	}
+	if (chip_reg < 0 || off_expect < 0 || store_idx < 0)
+		return false;
+
+	for (i = 0; i < n_loads; i++) {
+		if (load_idx[i] >= store_idx - 16 && load_idx[i] < store_idx && n_near < 8)
+			near[n_near++] = load_off[i];
+	}
+
+	if (n_near == 4) {
+		int cand_pcc, cand_pcc_en;
+		bool has_pcc = false, has_pcc_en = false;
+
+		off_max  = near[0];
+		off_ap   = near[1];
+		off_fcl  = near[2];
+		off_temp = near[3];
+		if (!(off_expect < off_max && off_max < off_ap && off_ap < off_temp && off_temp < off_fcl))
+			return false;
+
+		cand_pcc = off_fcl - 4;
+		cand_pcc_en = cand_pcc - 3;
+		for (i = store_idx; i < n_insns; i++) {
+			u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+			if (a64_is_str_w(w) && (int)a64_rn(w) == chip_reg &&
+			    (int)(a64_imm12(w) * 4) == cand_pcc)
+				has_pcc = true;
+			if (a64_is_ldrb_uimm(w) && (int)a64_rn(w) == chip_reg &&
+			    (int)a64_imm12(w) == cand_pcc_en)
+				has_pcc_en = true;
+		}
+		if (has_pcc) {
+			off_pcc = cand_pcc;
+			if (has_pcc_en)
+				off_pcc_en = cand_pcc_en;
+		}
+	} else if (n_near == 3) {
+		off_max  = near[0];
+		off_ap   = near[1];
+		off_temp = near[2];
+		if (!(off_expect < off_max && off_max < off_ap && off_ap < off_temp))
+			return false;
+	} else {
+		return false;
+	}
+
+	g_sv_off_expect = off_expect;
+	g_sv_off_max    = off_max;
+	g_sv_off_ap     = off_ap;
+	g_sv_off_temp   = off_temp;
+	g_sv_off_fcl    = off_fcl;
+	g_sv_off_pcc    = off_pcc;
+	g_sv_off_pcc_en = off_pcc_en;
+	return true;
+}
+
+/* 扫描 oplus_voocphy_ap_event_handle 尾部重装定时槽偏移：
+ * 匹配唯一的 strb wzr, [xChip, #slot+8] 与 ±6 指令内的 str x*, [xChip, #slot] */
+static bool svooc_scan_ap_event_slot(unsigned long fn, int *slot_out)
+{
+	int n_insns = warm_fn_insns(fn, 256);
+	int chip_reg = -1, found = -1, cnt = 0;
+	int i, j, lim;
+
+	if (n_insns < 16)
+		return false;
+
+	lim = n_insns < 20 ? n_insns : 20;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0xFFC00000u) == 0xF9400000u && a64_rn(w) == 0u && a64_rd(w) >= 19u) {
+			chip_reg = (int)a64_rd(w);
+			break;
+		}
+	}
+	if (chip_reg < 0)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		int op, slot, lo, hi;
+
+		if ((w & 0xFFC00000u) != 0x39000000u ||
+		    (int)a64_rn(w) != chip_reg || a64_rd(w) != 31u)
+			continue;
+		op = (int)a64_imm12(w);
+		if (op < 0x400 || (op & 7) != 0)
+			continue;
+		slot = op - 8;
+		lo = i > 6 ? i - 6 : 0;
+		hi = i + 7 < n_insns ? i + 7 : n_insns;
+		for (j = lo; j < hi; j++) {
+			u32 w2 = cv_rd32(fn + (unsigned long)j * 4);
+
+			if ((w2 & 0xFFC00000u) == 0xF9000000u &&
+			    (int)a64_rn(w2) == chip_reg &&
+			    (int)(a64_imm12(w2) * 8) == slot) {
+				found = slot;
+				cnt++;
+				break;
+			}
+		}
+	}
+	if (cnt != 1 || found < 0x400)
+		return false;
+	*slot_out = found;
+	return true;
+}
+
+static bool svooc_verify_notify_fn(unsigned long fn)
+{
+	int n_insns = warm_fn_insns(fn, 512);
+	bool has_sub4b = false, has_mov58 = false;
+	int i, lim;
+
+	if (n_insns < 32)
+		return false;
+	lim = n_insns < 48 ? n_insns : 48;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0x7FC00000u) == 0x51000000u && a64_imm12(w) == 0x4Bu) {
+			has_sub4b = true;
+			break;
+		}
+	}
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0xFFE00000u) == 0x52800000u && (((w >> 5) & 0xFFFFu) == 0x58u)) {
+			has_mov58 = true;
+			break;
+		}
+	}
+	return has_sub4b && has_mov58;
+}
+
+/* 统一扫描 C16/17 oplus_vooc_query_temp_range 与 C14/15 oplus_vooc_get_temp_range：
+ * 成对绑定最近的可选默认温区（cmn #-22，允许中间插 0..1 条非分支 mov）与连续活动温区表（cmp wTemp） */
+static bool svooc_scan_vooc_temp_range(unsigned long fn, int *nh_out, int *def_out)
+{
+	int n_insns = warm_fn_insns(fn, 256);
+	u32 base_mask = warm_scan_base_mask(fn, n_insns);
+	u32 temp_mask = 1u << 1;
+	int last_def = -1, best_def = -1, last_act = -1, prev_act = -1, n_act = 0;
+	int i, d, lim;
+
+	if (n_insns < 24)
+		return false;
+
+	lim = n_insns < 24 ? n_insns : 24;
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if ((w & 0xFFE0FFE0u) == 0x2A0003E0u && a64_rm(w) == 1u && a64_rd(w) < 31u)
+			temp_mask |= (1u << a64_rd(w));
+	}
+
+	for (i = 0; i + 1 < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 rt;
+		int off;
+		bool matched_def = false;
+
+		if (!a64_is_ldr_w(w) || !(base_mask & (1u << a64_rn(w))))
+			continue;
+		rt = a64_rd(w);
+		off = (int)(a64_imm12(w) * 4);
+
+		for (d = 1; d <= 2 && i + d < n_insns; d++) {
+			u32 nw = cv_rd32(fn + (unsigned long)(i + d) * 4);
+
+			if ((nw & 0xFFC0001Fu) == 0x3100001Fu &&
+			    a64_rn(nw) == rt && a64_imm12(nw) == 0x16u &&
+			    off >= 0x80 && off <= 0x200) {
+				last_def = off;
+				matched_def = true;
+				break;
+			}
+			if (a64_is_branch(nw))
+				break;
+		}
+		if (matched_def)
+			continue;
+
+		for (d = 1; d <= 2 && i + d < n_insns; d++) {
+			u32 nw = cv_rd32(fn + (unsigned long)(i + d) * 4);
+
+			if ((nw & 0xFFE0FC1Fu) == 0x6B00001Fu && off >= 0x400) {
+				u32 rn = a64_rn(nw);
+				u32 rm = a64_rm(nw);
+
+				if ((rn == rt && (temp_mask & (1u << rm))) ||
+				    ((temp_mask & (1u << rn)) && rm == rt)) {
+					if (n_act > 0 && off != prev_act + 4)
+						break;
+					prev_act = off;
+					last_act = off;
+					if (last_def >= 0x80)
+						best_def = last_def;
+					n_act++;
+					break;
+				}
+			}
+			if (a64_is_branch(nw))
+				break;
+		}
+	}
+
+	if (best_def < 0x80 || last_act < 0x400 || n_act < 4)
+		return false;
+	*def_out = best_def;
+	*nh_out  = last_act;
+	return true;
+}
+
+/* 扫描 oplus_voocphy_check_fastchg_real_allow 定位 voocphy 侧独立存储的 vooc_normal_high_temp
+ * （唯一 ldr + sub #0x14 42℃滞回特征；其备份在 off_nh + 4）与 vooc_high_temp（尾段 4 连载第 4 项） */
+static bool svooc_scan_vphy_real_allow(unsigned long fn, int *nh_out, int *hi_out)
+{
+	int n_insns = warm_fn_insns(fn, 256);
+	u32 base_mask = warm_scan_base_mask(fn, n_insns);
+	int sub20_idx = -1, off_nh = -1, sub20_cnt = 0;
+	int tail_loads[8], n_tail = 0;
+	int i, lim;
+
+	if (n_insns < 32)
+		return false;
+
+	for (i = 0; i + 1 < n_insns; i++) {
+		u32 w0 = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w1 = cv_rd32(fn + (unsigned long)(i + 1) * 4);
+
+		if (a64_is_ldr_w(w0) && (base_mask & (1u << a64_rn(w0))) &&
+		    a64_is_sub_wi(w1) && a64_imm12(w1) == 0x14u &&
+		    a64_rn(w1) == a64_rd(w0) && a64_rd(w1) == a64_rd(w0)) {
+			int off = (int)(a64_imm12(w0) * 4);
+
+			if (off >= 0x80 && off <= 0x200) {
+				sub20_idx = i;
+				off_nh = off;
+				sub20_cnt++;
+			}
+		}
+	}
+	if (sub20_cnt != 1 || sub20_idx < 0)
+		return false;
+
+	lim = sub20_idx + 40 < n_insns ? sub20_idx + 40 : n_insns;
+	for (i = sub20_idx + 2; i < lim && n_tail < 8; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (a64_is_ldr_w(w) && (base_mask & (1u << a64_rn(w)))) {
+			int off = (int)(a64_imm12(w) * 4);
+
+			if (off > off_nh && off <= off_nh + 0x60)
+				tail_loads[n_tail++] = off;
+		}
+	}
+	if (n_tail < 4 || tail_loads[1] != tail_loads[0] + 4 || tail_loads[3] != tail_loads[2] + 4)
+		return false;
+
+	*nh_out = off_nh;
+	*hi_out = tail_loads[3];
+	return true;
+}
+
+static inline bool addr_in_range(unsigned long a, unsigned long s, unsigned long e)
+{
+	return s != 0 && a >= s && a < e;
+}
+
+static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long chip = (unsigned long)regs->regs[0];
+	unsigned long lr   = (unsigned long)regs->regs[30];
+	unsigned long flags;
+	u32 cur_max, cur_ap, cur_temp, req_lvl;
+	int req_ma;
+
+	if (!kaddr_valid(chip) || (chip & 7))
+		return 0;
+
+	atomic_inc(&svooc_ap_seen);
+
+	cur_max  = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_max));
+	cur_ap   = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_ap));
+	cur_temp = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_temp));
+
+	svooc_lock(&flags);
+	if (chip != g_sv_chip) {
+		g_sv_chip = chip;
+		g_sv_stock_max = (cur_max > 0 && cur_max <= 127) ? cur_max : 0;
+		g_sv_stock_ap  = (cur_ap > 0 && cur_ap <= 127) ? cur_ap : 0;
+		g_sv_written_max = 0;
+		g_sv_cp_fault_cap = 0;
+		g_sv_stock_pcc_en = 0;
+		g_sv_pcc_bypassed = false;
+		g_sv_stock_ap_period = 0;
+		g_sv_ap_fast_active = false;
+	} else {
+		if (cur_max > 0 && cur_max <= 127 && cur_max != g_sv_written_max) {
+			if (g_sv_stock_max == 0 || cur_max < g_sv_stock_max)
+				g_sv_stock_max = cur_max;
+		}
+		if (cur_ap > 0 && cur_ap <= 127 && cur_ap != g_sv_written_max)
+			g_sv_stock_ap = cur_ap;
+	}
+
+	/* 从电荷泵异常 / IBUS 故障 3.0A 钳流保护：命中故障调用源时单会话锁存上限 */
+	if (cur_max > 0 && cur_max <= 30 &&
+	    (addr_in_range(lr, g_sv_intr_s, g_sv_intr_e) ||
+	     addr_in_range(lr, g_sv_ibus_s, g_sv_ibus_e) ||
+	     addr_in_range(lr, g_sv_ceh_s,  g_sv_ceh_e))) {
+		if (g_sv_cp_fault_cap == 0 || cur_max < g_sv_cp_fault_cap)
+			g_sv_cp_fault_cap = cur_max;
+	}
+
+	req_ma = READ_ONCE(svooc_ibus_ma);
+	if (req_ma < 300) {
+		svooc_unlock(flags);
+		return 0;
+	}
+
+	req_lvl = (u32)(req_ma / 100);
+	if (req_lvl < 3)
+		req_lvl = 3;
+	if (req_lvl > 127)
+		req_lvl = 127;
+	if (g_sv_cp_fault_cap > 0 && req_lvl > g_sv_cp_fault_cap)
+		req_lvl = g_sv_cp_fault_cap;
+	if (cur_temp >= 10 && cur_temp <= 127 && req_lvl > cur_temp)
+		req_lvl = cur_temp;
+
+	/* 1) PCC 绕过：暂存并置 0 pcc_support，防止函数尾部把 current_pcc 写回覆写 current_expect */
+	if (g_sv_off_pcc_en > 0) {
+		unsigned long pe_a = chip + (unsigned long)g_sv_off_pcc_en;
+
+		if (kaddr_valid(pe_a) && READ_ONCE(*(const u8 *)pe_a) == 1) {
+			g_sv_stock_pcc_en = 1;
+			WRITE_ONCE(*(u8 *)pe_a, 0);
+			g_sv_pcc_bypassed = true;
+		}
+	}
+
+	/* 2) 消除 2.0s ZOH 滞后：仅当 ap_event 定时槽 state==0（回调在途，hrtimer 跳过，零竞争）
+	 *    将原厂周期 (400 = 2000ms) 缩短至 SVOOC_FAST_AP_PERIOD (100 = 500ms) */
+	if (g_sv_off_ap_slot > 0) {
+		unsigned long slot_a = chip + (unsigned long)g_sv_off_ap_slot;
+
+		if (kaddr_valid(slot_a) && !(slot_a & 7) &&
+		    puc_rd_u32((const void *)slot_a) == 0) {
+			u32 cur_per = puc_rd_u32((const void *)(slot_a + 12));
+
+			if (cur_per >= 200 && cur_per <= 1000) {
+				g_sv_stock_ap_period = cur_per;
+				WRITE_ONCE(*(u32 *)(slot_a + 12), SVOOC_FAST_AP_PERIOD);
+				g_sv_ap_fast_active = true;
+			} else if (cur_per == SVOOC_FAST_AP_PERIOD && g_sv_stock_ap_period >= 200) {
+				g_sv_ap_fast_active = true;
+			}
+		}
+	}
+
+	WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_max), req_lvl);
+	WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_ap),  req_lvl);
+	if (g_sv_off_fcl > 0)
+		WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_fcl), 0);
+	if (g_sv_off_pcc > 0)
+		WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_pcc), 0);
+	g_sv_written_max = req_lvl;
+	svooc_unlock(flags);
+
+	atomic_set(&svooc_req_lvl, (int)req_lvl);
+	atomic_inc(&svooc_curr_patched);
+	return 0;
+}
+
+static int svooc_notify_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long lr;
+	int cnt;
+
+	if (!READ_ONCE(svooc_full_hook))
+		return 0;
+	if ((u32)regs->regs[1] != 0x5Au)
+		return 0;
+	/* 严格放行硬件安全定时器超时（oplus_voocphy_safe_event_handle） */
+	lr = (unsigned long)regs->regs[30];
+	if (addr_in_range(lr, g_sv_safe_s, g_sv_safe_e))
+		return 0;
+
+	/* FAST_NOTIFY_ONGOING：维持通信不复位 VOOCPHY（queue_delayed_work_on 天然幂等去重） */
+	regs->regs[1] = 0x58u;
+	cnt = atomic_inc_return(&svooc_full_blocked);
+	if ((cnt <= 3 || (cnt % 20) == 0) && READ_ONCE(svooc_debug))
+		pr_info("cvchg: svooc suppress FAST_NOTIFY_FULL (0x5a->0x58, cnt=%d)\n", cnt);
+	return 0;
+}
+
+static int svooc_reset_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long flags;
+
+	svooc_lock(&flags);
+	g_sv_chip = 0;
+	g_sv_stock_max = 0;
+	g_sv_stock_ap = 0;
+	g_sv_written_max = 0;
+	g_sv_cp_fault_cap = 0;
+	g_sv_stock_pcc_en = 0;
+	g_sv_pcc_bypassed = false;
+	g_sv_stock_ap_period = 0;
+	g_sv_ap_fast_active = false;
+	svooc_unlock(flags);
+	atomic_set(&svooc_req_lvl, 0);
+	return 0;
+}
+
+static int svooc_warm_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle_gated(WARM_SLOT_VOOC, (unsigned long)regs->regs[0],
+			  g_vooc_qtr_nh, g_vooc_qtr_def, g_vooc_qtr_def + 4, &svooc_warm_hook);
+	return 0;
+}
+
+static int svooc_vphy_warm_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle_gated(WARM_SLOT_VPHY, (unsigned long)regs->regs[0],
+			  g_vphy_ra_nh, g_vphy_ra_nh + 4, g_vphy_ra_hi, &svooc_warm_hook);
+	return 0;
+}
+
+static struct kprobe svooc_curr_kp      = { .pre_handler = svooc_curr_pre      };
+static struct kprobe svooc_notify_kp    = { .pre_handler = svooc_notify_pre    };
+static struct kprobe svooc_reset_kp     = { .pre_handler = svooc_reset_pre     };
+static struct kprobe svooc_warm_kp      = { .pre_handler = svooc_warm_pre      };
+static struct kprobe svooc_vphy_warm_kp = { .pre_handler = svooc_vphy_warm_pre };
+
+static int svooc_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+	bool w_cap = READ_ONCE(warm_slots[WARM_SLOT_VOOC].captured);
+	bool vw_act = READ_ONCE(warm_slots[WARM_SLOT_VPHY].active);
+	unsigned long flags;
+	u32 cp_fault;
+	bool ap_fast, pcc_byp;
+
+	svooc_lock(&flags);
+	cp_fault = g_sv_cp_fault_cap;
+	ap_fast  = g_sv_ap_fast_active;
+	pcc_byp  = g_sv_pcc_bypassed;
+	svooc_unlock(flags);
+
+	/* 16列（前 13 列向后兼容）：
+	 * curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked
+	 * warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act */
+	n += int_str(buf + n, svooc_curr_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, svooc_notify_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, svooc_warm_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&svooc_ap_seen));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&svooc_req_lvl));
+	buf[n++] = ' ';
+	n += int_str(buf + n, (int)cp_fault);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&svooc_curr_patched));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&svooc_full_blocked));
+	buf[n++] = ' ';
+	n += int_str(buf + n, w_cap ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_VOOC].active) ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_VOOC].orig_def));
+	buf[n++] = ' ';
+	n += int_str(buf + n, w_cap ? READ_ONCE(warm_slots[WARM_SLOT_VOOC].target_temp) : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, w_cap ? READ_ONCE(warm_slots[WARM_SLOT_VOOC].over_high) : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, ap_fast ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, pcc_byp ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, vw_act ? 1 : 0);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops svooc_stat_ops = { .get = svooc_stat_get };
+module_param_cb(svooc_stat, &svooc_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(svooc_stat, "read: curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi ap_fast pcc_bypass vphy_warm_act");
+
+static void __init svooc_resolve_range(const char *mod_sym, const char *plain_sym,
+				       int max_insns, unsigned long *s_out, unsigned long *e_out)
+{
+	unsigned long a = warm_sym_addr_mod(mod_sym, plain_sym);
+
+	if (a) {
+		int n = warm_fn_insns(a, max_insns);
+
+		*s_out = a;
+		*e_out = a + (unsigned long)n * 4;
+	}
+}
+
+static void __init svooc_init_hooks(void)
+{
+	unsigned long fn;
+
+	svooc_resolve_range("oplus_chg_v2:oplus_voocphy_interrupt_handler",
+			    "oplus_voocphy_interrupt_handler", 2048, &g_sv_intr_s, &g_sv_intr_e);
+	svooc_resolve_range("oplus_chg_v2:oplus_voocphy_ibus_check_event_handle",
+			    "oplus_voocphy_ibus_check_event_handle", 512, &g_sv_ibus_s, &g_sv_ibus_e);
+	svooc_resolve_range("oplus_chg_v2:oplus_voocphy_curr_event_handle",
+			    "oplus_voocphy_curr_event_handle", 2560, &g_sv_ceh_s, &g_sv_ceh_e);
+	svooc_resolve_range("oplus_chg_v2:oplus_voocphy_safe_event_handle",
+			    "oplus_voocphy_safe_event_handle", 256, &g_sv_safe_s, &g_sv_safe_e);
+
+	fn = warm_sym_addr_mod("oplus_chg_v2:oplus_voocphy_ap_event_handle",
+			       "oplus_voocphy_ap_event_handle");
+	if (fn && svooc_scan_ap_event_slot(fn, &g_sv_off_ap_slot))
+		pr_info("cvchg: svooc ap_slot=%#x\n", g_sv_off_ap_slot);
+
+	fn = warm_sym_addr_mod("oplus_chg_v2:oplus_voocphy_set_fastchg_current",
+			       "oplus_voocphy_set_fastchg_current");
+	if (fn && svooc_scan_set_fastchg_current(fn)) {
+		if (cv_register_kprobe_mod(&svooc_reset_kp,
+					   "oplus_chg_v2:oplus_voocphy_reset_variables",
+					   "oplus_voocphy_reset_variables") == 0) {
+			svooc_reset_kp_ok = true;
+			if (cv_register_kprobe_mod(&svooc_curr_kp,
+						   "oplus_chg_v2:oplus_voocphy_set_fastchg_current",
+						   "oplus_voocphy_set_fastchg_current") == 0) {
+				svooc_curr_kp_ok = true;
+				pr_info("cvchg: svooc curr @ %px (exp=%#x max=%#x ap=%#x temp=%#x fcl=%#x pcc=%#x pcc_en=%#x slot=%#x)\n",
+					svooc_curr_kp.addr, g_sv_off_expect, g_sv_off_max,
+					g_sv_off_ap, g_sv_off_temp, g_sv_off_fcl,
+					g_sv_off_pcc, g_sv_off_pcc_en, g_sv_off_ap_slot);
+			} else {
+				unregister_kprobe(&svooc_reset_kp);
+				svooc_reset_kp_ok = false;
+			}
+		}
+	}
+
+	fn = warm_sym_addr_mod("oplus_chg_v2:oplus_voocphy_set_status_and_notify_ap",
+			       "oplus_voocphy_set_status_and_notify_ap");
+	if (fn && svooc_verify_notify_fn(fn)) {
+		if (cv_register_kprobe_mod(&svooc_notify_kp,
+					   "oplus_chg_v2:oplus_voocphy_set_status_and_notify_ap",
+					   "oplus_voocphy_set_status_and_notify_ap") == 0) {
+			svooc_notify_kp_ok = true;
+			pr_info("cvchg: svooc notify @ %px (safe=%px..%px)\n",
+				svooc_notify_kp.addr, (void *)g_sv_safe_s, (void *)g_sv_safe_e);
+		}
+	}
+
+	/* 优先挂 C16/17 oplus_vooc_query_temp_range，不存在时自动回退 C14/15 oplus_vooc_get_temp_range */
+	fn = warm_sym_addr_mod("oplus_chg_v2:oplus_vooc_query_temp_range",
+			       "oplus_vooc_query_temp_range");
+	if (fn && svooc_scan_vooc_temp_range(fn, &g_vooc_qtr_nh, &g_vooc_qtr_def)) {
+		if (cv_register_kprobe_mod(&svooc_warm_kp,
+					   "oplus_chg_v2:oplus_vooc_query_temp_range",
+					   "oplus_vooc_query_temp_range") == 0) {
+			svooc_warm_kp_ok = true;
+			pr_info("cvchg: svooc warm(qtr) @ %px (nh=%#x def=%#x)\n",
+				svooc_warm_kp.addr, g_vooc_qtr_nh, g_vooc_qtr_def);
+		}
+	}
+	if (!svooc_warm_kp_ok) {
+		fn = warm_sym_addr_mod("oplus_chg_v2:oplus_vooc_get_temp_range",
+				       "oplus_vooc_get_temp_range");
+		if (fn && svooc_scan_vooc_temp_range(fn, &g_vooc_qtr_nh, &g_vooc_qtr_def)) {
+			if (cv_register_kprobe_mod(&svooc_warm_kp,
+						   "oplus_chg_v2:oplus_vooc_get_temp_range",
+						   "oplus_vooc_get_temp_range") == 0) {
+				svooc_warm_kp_ok = true;
+				pr_info("cvchg: svooc warm(gtr) @ %px (nh=%#x def=%#x)\n",
+					svooc_warm_kp.addr, g_vooc_qtr_nh, g_vooc_qtr_def);
+			}
+		}
+	}
+
+	/* 协同挂 oplus_voocphy_check_fastchg_real_allow，解除 voocphy 侧独立 440 温区重入拦截 */
+	fn = warm_sym_addr_mod("oplus_chg_v2:oplus_voocphy_check_fastchg_real_allow",
+			       "oplus_voocphy_check_fastchg_real_allow");
+	if (fn && svooc_scan_vphy_real_allow(fn, &g_vphy_ra_nh, &g_vphy_ra_hi)) {
+		if (cv_register_kprobe_mod(&svooc_vphy_warm_kp,
+					   "oplus_chg_v2:oplus_voocphy_check_fastchg_real_allow",
+					   "oplus_voocphy_check_fastchg_real_allow") == 0) {
+			svooc_vphy_warm_kp_ok = true;
+			pr_info("cvchg: svooc vphy_warm @ %px (nh=%#x hi=%#x)\n",
+				svooc_vphy_warm_kp.addr, g_vphy_ra_nh, g_vphy_ra_hi);
+		}
+	}
+}
+
+/* ============================================================================
+ * 钩子 F：电量计芯片原始温度 T_FG 只读监测（oplus_mms_gauge_real_temp）
+ *
+ * 严格纯只读（绝不改写寄存器、绝不屏蔽 TFG_VOTER）：
+ * 在 oplus_mms_gauge_real_temp 调用 oplus_gauge_get_batt_temperature 后紧随的
+ * `str wRt, [xRn]` 处挂单点 kprobe，捕获保护板电量计 IC 原始温度（0.1°C）导出至
+ * 只读参数 tfg_stat（ok temp01 seq），供用户态在 72–76°C 提前平滑回撤电流，
+ * 避免 150W 冲破原厂 80.0°C TFG_VOTER 硬断 5V。
+ * ============================================================================ */
+
+static bool     tfg_kp_ok;
+static u32      g_tfg_str_off;
+static u32      g_tfg_reg;
+static u32      g_tfg_expect_insn;
+static atomic_t g_tfg_temp01 = ATOMIC_INIT(0);
+static atomic_t g_tfg_seq    = ATOMIC_INIT(0);
+
+static bool __init tfg_scan_real_temp(unsigned long fn)
+{
+	const u32 *code = (const u32 *)fn;
+	int n = warm_fn_insns(fn, 64);
+	int bl_cnt = 0;
+	int i, j;
+
+	if (n < 12)
+		return false;
+
+	for (i = 0; i < n; i++) {
+		if ((code[i] & 0xFC000000u) == 0x94000000u) {
+			bl_cnt++;
+			if (bl_cnt == 2) {
+				for (j = i + 1; j < n && j <= i + 8; j++) {
+					u32 insn = code[j];
+					/* str wRt, [xRn, #0] */
+					if ((insn & 0xFFFFFC00u) == 0xB9000000u) {
+						u32 rt = insn & 0x1Fu;
+						u32 rn = (insn >> 5) & 0x1Fu;
+						if (rt < 31 && rn < 31) {
+							g_tfg_str_off = (u32)j * 4u;
+							g_tfg_reg = rt;
+							g_tfg_expect_insn = insn;
+							return true;
+						}
+					}
+				}
+				return false;
+			}
+		}
+	}
+	return false;
+}
+
+static int tfg_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	int t = (int)(s32)regs->regs[g_tfg_reg];
+
+	if (t >= -400 && t <= 1500) {
+		atomic_set(&g_tfg_temp01, t);
+		atomic_inc(&g_tfg_seq);
+	}
+	return 0;
+}
+
+static struct kprobe tfg_kp = { .pre_handler = tfg_pre };
+
+static int tfg_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	/* 3列：ok temp01 seq */
+	n += int_str(buf + n, tfg_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_tfg_temp01));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_tfg_seq) & 0x7FFFFFFF);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops tfg_stat_ops = { .get = tfg_stat_get };
+module_param_cb(tfg_stat, &tfg_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(tfg_stat, "read-only fuel-gauge die temp: ok temp01 seq");
+
+static void __init tfg_init_hook(void)
+{
+	unsigned long fn = warm_sym_addr_mod("oplus_chg_v2:oplus_mms_gauge_real_temp",
+					     "oplus_mms_gauge_real_temp");
+	int ret;
+
+	if (!fn || !tfg_scan_real_temp(fn)) {
+		pr_warn("cvchg: tfg 跨版本指纹未匹配，跳过只读 T_FG 监测\n");
+		return;
+	}
+	tfg_kp.symbol_name = NULL;
+	tfg_kp.offset = 0;
+	tfg_kp.addr = (kprobe_opcode_t *)(fn + (unsigned long)g_tfg_str_off);
+	ret = register_kprobe(&tfg_kp);
+	if (ret == 0) {
+		if ((u32)tfg_kp.opcode != g_tfg_expect_insn) {
+			unregister_kprobe(&tfg_kp);
+			pr_warn("cvchg: tfg opcode mismatch (%#x != %#x), unregistered\n",
+				(u32)tfg_kp.opcode, g_tfg_expect_insn);
+			return;
+		}
+		tfg_kp_ok = true;
+		pr_info("cvchg: tfg readonly kprobe @ %px (+%#x, w%u)\n",
+			tfg_kp.addr, g_tfg_str_off, g_tfg_reg);
+	} else {
+		pr_warn("cvchg: register_kprobe(tfg) -> %d\n", ret);
+	}
+}
+
 static int __init cvchg_init(void)
 {
 	int ret;
@@ -2488,28 +3469,72 @@ puc_skip:;
 	/* 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈 */
 	pdo_init_hook();
 
+	/* 钩子 E：AP VOOCPHY SVOOC 100 mA 调流 / 去阶梯 / 防提前满充 / WARM 温区解除 */
+	svooc_init_hooks();
+
+	/* 钩子 F：只读电量计保护板温度 T_FG 观测（绝不阻断 TFG_VOTER） */
+	tfg_init_hook();
+
 	/* 所有钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
-	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok && !pdo_kp_ok) {
+	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok &&
+	    !pdo_kp_ok && !svooc_curr_kp_ok && !svooc_notify_kp_ok &&
+	    !svooc_warm_kp_ok && !svooc_vphy_warm_kp_ok && !tfg_kp_ok) {
 		pr_err("cvchg: 所有钩子都未注册成功，拒绝加载\n");
 		return -ENOENT;
 	}
 
-	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d) —— 默认全关\n",
+	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d svooc=%d/%d/%d/%d tfg=%d) —— 默认全关\n",
 		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0,
 		warm_ufcs_mon_ok ? 1 : 0, warm_ufcs_gw_ok ? 1 : 0,
 		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0,
-		pdo_kp_ok ? 1 : 0);
+		pdo_kp_ok ? 1 : 0,
+		svooc_curr_kp_ok ? 1 : 0, svooc_notify_kp_ok ? 1 : 0,
+		svooc_warm_kp_ok ? 1 : 0, svooc_vphy_warm_kp_ok ? 1 : 0,
+		tfg_kp_ok ? 1 : 0);
 	return 0;
 }
 
 static void __exit cvchg_exit(void)
 {
+	unsigned long sv_flags;
+
 	WRITE_ONCE(full_hook, false);
 	WRITE_ONCE(ladder_hook, 0);
 	WRITE_ONCE(warm_hook, 0);
 	WRITE_ONCE(pdo_hook, false);
+	WRITE_ONCE(svooc_full_hook, false);
+	WRITE_ONCE(svooc_warm_hook, 0);
+	WRITE_ONCE(svooc_ibus_ma, 0);
 
 	/* 先反注册全部 kprobe，确保没有在途回调会在 restore 之后把改写值再写回去 */
+	if (tfg_kp_ok) {
+		unregister_kprobe(&tfg_kp);
+		tfg_kp_ok = false;
+	}
+	if (svooc_curr_kp_ok) {
+		unregister_kprobe(&svooc_curr_kp);
+		svooc_curr_kp_ok = false;
+	}
+	if (svooc_notify_kp_ok) {
+		unregister_kprobe(&svooc_notify_kp);
+		svooc_notify_kp_ok = false;
+	}
+	if (svooc_reset_kp_ok) {
+		unregister_kprobe(&svooc_reset_kp);
+		svooc_reset_kp_ok = false;
+	}
+	if (svooc_warm_kp_ok) {
+		unregister_kprobe(&svooc_warm_kp);
+		svooc_warm_kp_ok = false;
+	}
+	if (svooc_vphy_warm_kp_ok) {
+		unregister_kprobe(&svooc_vphy_warm_kp);
+		svooc_vphy_warm_kp_ok = false;
+	}
+	svooc_lock(&sv_flags);
+	svooc_restore_state_locked();
+	svooc_unlock(sv_flags);
+
 	if (pdo_kp_ok) {
 		unregister_kprobe(&pdo_err_kp);
 		pdo_kp_ok = false;
@@ -2542,11 +3567,12 @@ static void __exit cvchg_exit(void)
 		unregister_kprobe(&vote_kp);
 		vote_kp_ok = false;
 	}
-	pr_info("cvchg: unloaded (full=%d/%d puc=%d/%d warm=%d/%d pdo=%d/%d)\n",
+	pr_info("cvchg: unloaded (full=%d/%d puc=%d/%d warm=%d/%d pdo=%d/%d svooc=%d/%d)\n",
 		atomic_read(&full_seen), atomic_read(&full_blocked),
 		atomic_read(&puc_calls), atomic_read(&puc_patch),
 		atomic_read(&warm_calls), atomic_read(&warm_patched),
-		atomic_read(&pdo_hits), atomic_read(&pdo_recovered));
+		atomic_read(&pdo_hits), atomic_read(&pdo_recovered),
+		atomic_read(&svooc_curr_patched), atomic_read(&svooc_full_blocked));
 }
 
 module_init(cvchg_init);

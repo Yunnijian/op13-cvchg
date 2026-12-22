@@ -234,6 +234,7 @@ impl PidTestExt for PidState {
             v_high_ok,
             cv_only,
             cap: BusMa(cap_current),
+            tfg_protect: None,
             thermal_ceil: BusMa(ceiling),
             pps_env: (pps_env > 0).then_some(BusMa(pps_env)),
             kernel_safety: ctx.kernel_safety,
@@ -1713,16 +1714,16 @@ fn test_device_policy_invariants_and_lookup_boundaries() {
             );
         } else {
             assert_eq!(pol.over_high_temp, Temp01C(510), "model={}", p.model);
-            assert_eq!(pol.warm_target_temp, Temp01C(500), "model={}", p.model);
+            assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", p.model);
             assert_eq!(
                 pol.default_engage_max_temp_01c(),
-                Temp01C(500),
+                Temp01C(495),
                 "model={}",
                 p.model
             );
             assert_eq!(
                 pol.default_engage_resume_temp_01c(),
-                Temp01C(480),
+                Temp01C(475),
                 "model={}",
                 p.model
             );
@@ -1852,9 +1853,9 @@ fn test_op13_pjz110_snapshot_zero_regression() {
     assert_eq!(pol.vooc_max_w, 100);
     assert!(!pol.ufcs_below_svooc());
     assert_eq!(pol.over_high_temp, Temp01C(510));
-    assert_eq!(pol.warm_target_temp, Temp01C(500));
-    assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(500));
-    assert_eq!(pol.default_engage_resume_temp_01c(), Temp01C(480));
+    assert_eq!(pol.warm_target_temp, Temp01C(495));
+    assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(495));
+    assert_eq!(pol.default_engage_resume_temp_01c(), Temp01C(475));
     assert!(pol.is_valid_voltage_hierarchy());
 
     // 2. Config default & validation snapshot for OnePlus 13 (PJZ110)
@@ -1869,15 +1870,17 @@ fn test_op13_pjz110_snapshot_zero_regression() {
             "CFG_SHELL_TEMP_INJECT=0\n",
             "CFG_SHELL_TEMP_INJECT_VAL=360\n",
             "CFG_BYPASS_FORCE_BUCK=0\n",
-            "CFG_ENGAGE_MAX_TEMP=500\n",
-            "CFG_ENGAGE_RESUME_TEMP=480\n",
+            "CFG_ENGAGE_MAX_TEMP=495\n",
+            "CFG_ENGAGE_RESUME_TEMP=475\n",
             "CFG_UFCS_ENABLE=1\n",
             "CFG_VOOC_ENABLE=1\n",
             "CFG_PPS_ENABLE=1\n",
+            "CFG_SVOOC_CV_ENABLE=0\n",
             "CFG_FULL_HOOK_ENABLE=1\n",
             "CFG_LADDER_HOOK_ENABLE=1\n",
             "CFG_CAP_MAX=9100\n",
             "CFG_PPS_CAP_MAX=5000\n",
+            "CFG_SVOOC_CAP_MAX=9100\n",
             "CFG_SOC_CV_ONLY=85\n",
             "CFG_VBAT_CV_ONLY=4560\n",
             "CFG_SETPOINT=4560\n",
@@ -1903,7 +1906,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
             "CFG_TERM_CURR=1100\n",
             "CFG_TERM_SOC=100\n",
             "CFG_TERM_COUNT=3\n",
-            "CFG_FULL_HOOK_MAX_TEMP=500\n",
+            "CFG_FULL_HOOK_MAX_TEMP=495\n",
             "CFG_LADDER_MV_MARGIN=15\n",
             "CFG_RAMP_COARSE_MA=500\n",
             "CFG_RAMP_COARSE_BELOW_PCT=100\n",
@@ -1946,10 +1949,15 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "LADDER_HOOK=0\n",
         "WARM_HOOK=0\n",
         "PDO_HOOK=0\n",
+        "SVOOC_FULL_HOOK=0\n",
+        "SVOOC_WARM_HOOK=0\n",
+        "SVOOC_IBUS_MA=0\n",
         "PUC_STAT=10 2 1 0 1 888 0 0\n",
         "FULL_STAT=50 3 1\n",
         "WARM_STAT=1 1 1 440 1 0 0 0 20 2 0\n",
         "PDO_STAT=1 456 24 0 10880 1 0 0 0\n",
+        "SVOOC_STAT=\n",
+        "TFG_STAT=\n",
         "PUC_PATCHED=2\n",
         "PUC_SKIPPED=0\n",
         "VBAT_MV=4420\n",
@@ -1993,12 +2001,16 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "POLICY_SVOOC_MAX_W=100\n",
         "POLICY_UFCS_LT_SVOOC=0\n",
         "POLICY_PPS_CAP_MAX=5000\n",
-        "POLICY_WARM_TARGET=500\n",
+        "POLICY_SVOOC_CAP_MAX=9100\n",
+        "POLICY_WARM_TARGET=495\n",
         "POLICY_OVER_HIGH=510\n",
-        "POLICY_ENGAGE_MAX_TEMP=500\n",
+        "POLICY_ENGAGE_MAX_TEMP=495\n",
         "POLICY_TERM_CURR_SCOPE=bus_11v\n",
         "CAPS_UFCS=1\n",
         "CAPS_PPS=1\n",
+        "CAPS_VOOC_CURR=0\n",
+        "CAPS_AP_VOOCPHY=0\n",
+        "CAPS_ADSP_VOOC_ASSIST=0\n",
         "CAPS_UFCS_DISABLE=1\n",
         "CAPS_VOOC_DISABLE=1\n",
         "CAPS_PPS_DISABLE=1\n",
@@ -2125,7 +2137,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert_eq!(pol.fv_default, CellMv(4540));
         assert_eq!(pol.pps_no_ladder_clamp, CellMv(4480));
         assert_eq!(pol.over_high_temp, Temp01C(510));
-        assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(500));
+        assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(495));
 
         assert!(conf_write_default(&env, false));
         let txt = fs::read_to_string(&env.conf_path).unwrap();
@@ -2134,7 +2146,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert!(txt.contains("PPS_SETPOINT=4530\n"));
         let (cfg, _) = load_config_and_policy(&env);
         assert_eq!(cfg.setpoint, 4540);
-        assert_eq!(cfg.engage_max_temp, 500);
+        assert_eq!(cfg.engage_max_temp, 495);
         assert_eq!(check_conf_file(&env).0, 0);
         assert_eq!(pol.cell_series.cell_to_bus(CellMa(12000), true), BusMa(6000));
         let _ = fs::remove_dir_all(&base);
@@ -2430,6 +2442,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_pid,
         StageBVotes {
             cap: Some(BusMa(5000)),
+            tfg_protect: None,
             thermal: Some(BusMa(5000)),
             pps_env: Some(BusMa(5000)),
             kernel_safety: Some(BusMa(5000)),
@@ -2442,6 +2455,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_pid,
         StageBVotes {
             cap: Some(BusMa(5000)),
+            tfg_protect: None,
             thermal: Some(BusMa(5000)),
             pps_env: Some(BusMa(5000)),
             kernel_safety: None,
@@ -2454,6 +2468,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_pid,
         StageBVotes {
             cap: Some(BusMa(6000)),
+            tfg_protect: None,
             thermal: Some(BusMa(5000)),
             pps_env: Some(BusMa(5000)),
             kernel_safety: None,
@@ -2466,6 +2481,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_pid,
         StageBVotes {
             cap: Some(BusMa(6000)),
+            tfg_protect: None,
             thermal: Some(BusMa(6000)),
             pps_env: Some(BusMa(5000)),
             kernel_safety: None,
@@ -2485,6 +2501,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_ov,
         StageBVotes {
             cap: Some(BusMa(5000)),
+            tfg_protect: None,
             thermal: Some(BusMa(5000)),
             pps_env: Some(BusMa(3000)), // ignored for OverVoltCut
             kernel_safety: None,
@@ -2505,6 +2522,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_hold,
         StageBVotes {
             cap: Some(BusMa(5000)),
+            tfg_protect: None,
             thermal: Some(BusMa(5000)),
             pps_env: Some(BusMa(2340)),
             kernel_safety: None,
@@ -2516,6 +2534,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         cand_hold,
         StageBVotes {
             cap: Some(BusMa(5000)),
+            tfg_protect: None,
             thermal: Some(BusMa(2200)),
             pps_env: Some(BusMa(2340)),
             kernel_safety: None,
@@ -2827,11 +2846,11 @@ fn test_phase3_warm_stat_15col_and_unified_temp_bounds_mt6993() {
     assert_eq!(tb_15.engage_max, Temp01C(495));
     assert_eq!(tb_15.full_hook_max, Temp01C(495));
 
-    // 3. Unknown device (policy default=500) honors kernel-captured warm_stat target=495
+    // 3. Unknown device (unified policy default=495) honors kernel-captured warm_stat target=495
     let _ = fs::remove_file(env.device_model_cache_file());
     fs::write(env.device_model_cache_file(), "UNKNOWN_MTK\n").unwrap();
     let pol_unk = DevicePolicy::resolve(&env, 0);
-    assert_eq!(pol_unk.default_engage_max_temp_01c(), Temp01C(500));
+    assert_eq!(pol_unk.default_engage_max_temp_01c(), Temp01C(495));
     let tb_unk_from_ko = effective_temp_bounds(&cfg_high, &pol_unk, Some(&ws15));
     assert_eq!(tb_unk_from_ko.engage_max, Temp01C(495));
 
@@ -3328,9 +3347,9 @@ fn test_phase4_status_policy_caps_mt6993_3a_and_trimmed() {
     assert!(st2.contains("POLICY_PPS_CLAMP_MV=4450\n"));
     assert!(st2.contains("POLICY_PPS_VALIDATE_MAX_MV=4460\n"));
     assert!(st2.contains("POLICY_PPS_CAP_MAX=3000\n"));
-    assert!(st2.contains("POLICY_WARM_TARGET=500\n"));
+    assert!(st2.contains("POLICY_WARM_TARGET=495\n"));
     assert!(st2.contains("POLICY_OVER_HIGH=510\n"));
-    assert!(st2.contains("POLICY_ENGAGE_MAX_TEMP=500\n"));
+    assert!(st2.contains("POLICY_ENGAGE_MAX_TEMP=495\n"));
 
     // 3. Trimmed device missing PPS_CURR, VOOC_DISABLE, shell_back, PLC_FORCE_BUCK
     fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
@@ -5117,6 +5136,7 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
             v_high_ok: true,
             cv_only: false,
             cap: BusMa(5000),
+            tfg_protect: None,
             thermal_ceil: BusMa(5000),
             pps_env: None,
             kernel_safety: None,
@@ -5137,4 +5157,460 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
         );
         assert!(pid.dcir.r_est_mohm > 0);
     }
+}
+
+#[test]
+fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
+    use crate::control::{parse_svooc_stat, read_kernel_safety};
+    use crate::device::detect_ap_voocphy;
+    use crate::power::cap_for_proto_full;
+    use crate::sys::{clear_kernel_hooks, read_trimmed};
+
+    // 1. 13-col svooc_stat parser + cp_fault & warm target extraction
+    let st = parse_svooc_stat("1 1 1 42 73 30 120 4 1 1 440 495 500").unwrap();
+    assert!(st.hooks_ready());
+    assert_eq!(st.ap_seen, 42);
+    assert_eq!(st.cp_fault_cap_ma(), Some(BusMa(3000)));
+    assert_eq!(st.captured_warm_target(), Some(Temp01C(495)));
+    assert!(parse_svooc_stat("1 1 1 short").is_none());
+
+    // 2. FastProto::Svooc 100mA quantization & overvolt pullback
+    assert_eq!(FastProto::from_chgtype(14), Some(FastProto::Svooc));
+    assert_eq!(FastProto::Svooc.quantize_current(7380, false, 7300), 7300);
+    assert_eq!(FastProto::Svooc.quantize_current(4190, false, 7300), 4100);
+    assert_eq!(FastProto::Svooc.quantize_current(450, false, 7300), 500);
+    assert_eq!(FastProto::Svooc.quantize_current(250, true, 7300), 300);
+    assert_eq!(
+        FastProto::Svooc.overvolt_pullback(5000, false, BusMa(5000), BusMa(5000), false),
+        4900
+    );
+
+    // 3. SVOOC cap decoupled from low-UFCS cap_max (Find X8: 44W UFCS=4000mA, 80W SVOOC=7300mA)
+    let pc = cap_for_proto_full(14, 80_000, 80_000, 4000, 5000, 7300, 0).unwrap();
+    assert_eq!(pc.cap_ma, 7300);
+    let pc_hi = cap_for_proto_full(14, 150_000, 150_000, 9100, 5000, 12700, 0).unwrap();
+    assert_eq!(pc_hi.cap_ma, 12700);
+
+    // 4. DT big-endian oplus,voocphy_support detection (1=ADSP false, 2/3=AP true) + cleanup
+    let (base, env) = make_temp_env("svooc_ap_unit");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+
+    // ADSP (1) -> false even if svooc_stat has ap_seen > 0
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_stat"), "1 1 1 10 0 0 0 0 0 0 0 0 0\n").unwrap();
+    assert!(!detect_ap_voocphy(&env));
+
+    // AP dual-CP (3) -> true (clear cache first)
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    assert!(detect_ap_voocphy(&env));
+
+    // VOOC_CURR KernelSafety parser catches BAD_SUBBOARD_VOTER
+    let vooc_curr_dir = env.vot_dir.join("VOOC_CURR");
+    fs::create_dir_all(&vooc_curr_dir).unwrap();
+    fs::write(
+        vooc_curr_dir.join("status"),
+        "VOOC_CURR: DEF_VOTER:\t\ten=1 v=9500\nVOOC_CURR: BAD_SUBBOARD_VOTER:\t\ten=1 v=2500\nVOOC_CURR: effective=BAD_SUBBOARD_VOTER type=Min v=2500\n",
+    )
+    .unwrap();
+    let ks = read_kernel_safety(&env, 14);
+    assert_eq!(ks.vote.as_ref().map(|v| v.voter.as_str()), Some("BAD_SUBBOARD_VOTER"));
+    assert_eq!(ks.vote.as_ref().map(|v| v.limit), Some(BusMa(2500)));
+
+    // clear_kernel_hooks resets svooc_ibus_ma / svooc_full_hook / svooc_warm_hook to 0
+    fs::write(env.cvchg_param_dir.join("svooc_ibus_ma"), "7300\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_full_hook"), "1\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_warm_hook"), "1\n").unwrap();
+    clear_kernel_hooks(&env);
+    assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_ibus_ma")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_full_hook")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_warm_hook")).as_deref(), Some("0"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_svooc_p0_p1_p2_audit_fixes() {
+    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, SvoocStat};
+    use crate::control::{
+        parse_svooc_stat, read_effective_temp_bounds, ControlOut, CurrentActuator,
+    };
+    use crate::device::detect_voocphy_mode;
+
+    // 1. 16-col & legacy 13-col svooc_stat parsing (ap_fast, pcc_bypass, vphy_warm_act, warm_hi)
+    let st16 = parse_svooc_stat("1 1 1 42 73 30 120 4 1 1 440 495 500 1 1 1").unwrap();
+    assert!(st16.hooks_ready() && st16.ap_fast && st16.pcc_bypass && st16.vphy_warm_act);
+    assert_eq!(st16.captured_warm_target(), Some(Temp01C(495)));
+    assert_eq!(st16.captured_warm_hi(), Some(Temp01C(500)));
+
+    let st13 = parse_svooc_stat("1 1 1 42 73 0 10 0 1 1 440 495 500").unwrap();
+    assert!(!st13.ap_fast && !st13.pcc_bypass && !st13.vphy_warm_act);
+    assert_eq!(st13.captured_warm_hi(), Some(Temp01C(500)));
+
+    // 2. First-class CurrentActuator & min_active_bus_ma decoupling
+    assert_eq!(FastProto::Ufcs.current_actuator(), CurrentActuator::Votable("UFCS_CURR"));
+    assert_eq!(FastProto::Pps.current_actuator(), CurrentActuator::Votable("PPS_CURR"));
+    assert_eq!(
+        FastProto::Svooc.current_actuator(),
+        CurrentActuator::KernelParam("svooc_ibus_ma")
+    );
+    assert_eq!(FastProto::Svooc.min_active_bus_ma(), 300);
+    assert_eq!(FastProto::Ufcs.min_active_bus_ma(), 0);
+
+    // 3. Config validation & sanitization: VOOC_ENABLE=0 forbids SVOOC_CV_ENABLE=1
+    let pol = DevicePolicy::op13_baseline();
+    let mut cfg = Config::default_for(&pol);
+    cfg.vooc_enable = 0;
+    cfg.svooc_cv_enable = 1;
+    let err = cfg.validate_for(&pol).unwrap_err();
+    assert_eq!(err.code, "svooc_cv_needs_vooc");
+    cfg.sanitize_for(&pol);
+    assert_eq!(cfg.svooc_cv_enable, 0, "sanitize_for must auto-clear SVOOC_CV_ENABLE when VOOC_ENABLE=0");
+
+    // 4. Recursive DT probe skips 0-byte boolean flags (like qcom,battery_charger) & finds nested 4-byte u32
+    let (base, env) = make_temp_env("svooc_p0_p1_p2");
+    fs::create_dir_all(env.dt_root.join("soc/qcom,battery_charger")).unwrap();
+    fs::write(env.dt_root.join("soc/qcom,battery_charger/oplus,voocphy_support"), []).unwrap();
+    fs::create_dir_all(env.dt_root.join("vendor_custom/nested_vooc")).unwrap();
+    fs::write(
+        env.dt_root.join("vendor_custom/nested_vooc/oplus,voocphy_support"),
+        2u32.to_be_bytes(),
+    )
+    .unwrap();
+    assert_eq!(detect_voocphy_mode(&env), (true, false));
+
+    // DT=1 (ADSP) explicitly sets known_adsp=true even when svooc_stat reports ap_seen>0
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    let _ = fs::remove_dir_all(env.dt_root.join("vendor_custom"));
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("svooc_stat"),
+        "1 1 1 50 0 0 0 0 1 1 440 495 500 1 0 1\n",
+    )
+    .unwrap();
+    assert_eq!(detect_voocphy_mode(&env), (false, true));
+
+    // DT absent + svooc_stat ap_seen>0 -> runtime fallback detects (true, false)
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    let _ = fs::remove_dir_all(env.dt_root.join("soc/oplus,vooc"));
+    assert_eq!(detect_voocphy_mode(&env), (true, false));
+
+    // DT absent + ap_seen=0 -> (false, false), leaving runtime ap_seen>0 fallback unblocked in proto_eligible
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    fs::write(
+        env.cvchg_param_dir.join("svooc_stat"),
+        "1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    assert_eq!(detect_voocphy_mode(&env), (false, false));
+
+    // 5. Controller::check_nodes succeeds on AP-VOOCPHY-only device (no UFCS_CURR / PPS_CURR)
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    fs::remove_dir_all(env.vot_dir.join("UFCS_CURR")).unwrap();
+    fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
+    let mut ctl_ap = Controller::new(env.clone());
+    ctl_ap.disarm_cleanup_for_test();
+    assert!(
+        ctl_ap.check_nodes(),
+        "AP-VOOCPHY-only device must pass check_nodes() without UFCS_CURR/PPS_CURR"
+    );
+
+    // 6. read_effective_temp_bounds honors svooc_stat 49.5C & WebUI status reports HT_HOLD=1 at 495
+    fs::write(env.device_model_cache_file(), "PKB110\n").unwrap();
+    fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\n").unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("svooc_stat"),
+        "1 1 1 20 73 0 10 0 1 1 440 495 500 1 1 1\n",
+    )
+    .unwrap();
+    let (cfg_pkb, pol_pkb) = load_config_and_policy(&env);
+    let tb_sv = read_effective_temp_bounds(&env, &cfg_pkb, &pol_pkb, Some(14));
+    assert_eq!(tb_sv.engage_max, Temp01C(495));
+    assert_eq!(tb_sv.full_hook_max, Temp01C(495));
+
+    fs::write(
+        &env.content_file,
+        ",495,480,4350,4348,-8000,55,55,1,14,0,4000,9200,55,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (rc, st_out) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st_out.contains("HT_HOLD=1\n"), "SVOOC at 49.5C must report HT_HOLD=1:\n{}", st_out);
+    assert!(st_out.contains("POLICY_WARM_TARGET=495\n"), "SVOOC takeover must report 495 warm target:\n{}", st_out);
+
+    // 7. ENGAGE merges cp_fault_cap_ma on tick 1; KernelSafety 0mA / 200mA releases SVOOC; 400mA does NOT round up to 500mA
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let sv_fault = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 10,
+        req_lvl: 30,
+        cp_fault: 30,
+        curr_patched: 1,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        ap_fast: true,
+        pcc_bypass: false,
+        vphy_warm_act: true,
+    });
+    let mk_sv_obs = |now_ms: u64, sv: Option<SvoocStat>, ks: Option<i64>| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: sv,
+        kernel_safety: KernelSafetyParseResult {
+            vote: ks.map(|ma| KernelSafetyVote {
+                voter: "BTB_TEMP_OVER_VOTER".to_string(),
+                limit: BusMa(ma),
+                hard_stop: ma == 0,
+            }),
+            malformed_lines: 0,
+            node_missing: false,
+        },
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 45,
+            vbat_mv: 4150,
+            ibat_ma: 9000,
+            batt_temp: 330,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // Tick 1 ENGAGE with cp_fault=30 (3000mA) while ibat=9000mA (4500mA bus on 1S) -> initial target must be <= 3000mA!
+    let out1 = ctl.engine.step_tick(&mk_sv_obs(1000, sv_fault, None));
+    match out1.hw.control {
+        ControlOut::Active { proto: FastProto::Svooc, bus_ma, .. } => {
+            assert!(
+                (300..=3000).contains(&bus_ma),
+                "ENGAGE tick 1 must apply cp_fault_cap_ma (<=3000mA), got {}",
+                bus_ma
+            );
+        }
+        other => panic!("expected Active SVOOC on ENGAGE, got {:?}", other),
+    }
+
+    // KernelSafety = 400mA in CC must write 400mA (NOT round up to 500mA!)
+    let out400 = ctl.engine.step_tick(&mk_sv_obs(2000, sv_fault, Some(400)));
+    assert_eq!(
+        out400.hw.control,
+        ControlOut::Active { proto: FastProto::Svooc, bus_ma: 400, force_write: false }
+    );
+
+    // KernelSafety = 200mA (< 300mA SVOOC wire min) must release to stock & turn off SVOOC hooks
+    let out200 = ctl.engine.step_tick(&mk_sv_obs(3000, sv_fault, Some(200)));
+    assert!(
+        matches!(out200.hw.control, ControlOut::Released { .. }),
+        "SVOOC KernelSafety=200mA must release to stock, got {:?}",
+        out200.hw.control
+    );
+    assert!(!out200.hw.hooks.svooc_full && !out200.hw.hooks.svooc_warm);
+
+    // KernelSafety = 0mA hard stop must also release to stock & turn off SVOOC hooks
+    let out0 = ctl.engine.step_tick(&mk_sv_obs(4000, sv_fault, Some(0)));
+    assert!(matches!(out0.hw.control, ControlOut::Released { .. }));
+    assert!(!out0.hw.hooks.svooc_full && !out0.hw.hooks.svooc_warm);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
+    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
+    use crate::control::{parse_tfg_stat, ControlOut, TfgGuardState, ADSP_VOOC_RATCHET_SOC};
+
+    // 1. parse_tfg_stat + TfgGuardState smooth derate, hysteresis release & staleness guard
+    let st = parse_tfg_stat("1 752 14").unwrap();
+    assert!(st.ok && st.temp_01c == Temp01C(752) && st.seq == 14);
+    assert!(parse_tfg_stat("1 2000 1").is_none());
+    assert!(parse_tfg_stat("1 500 -1").is_none());
+
+    let mut tg = TfgGuardState::default();
+    assert_eq!(
+        tg.step(Some(TfgStat { ok: true, temp_01c: Temp01C(650), seq: 1 }), BusMa(13_600), BusMa(910), 1000),
+        None
+    );
+    let _ = tg.step(Some(TfgStat { ok: true, temp_01c: Temp01C(725), seq: 2 }), BusMa(13_600), BusMa(910), 3000);
+    assert!(tg.active);
+    let c1 = tg.step(Some(TfgStat { ok: true, temp_01c: Temp01C(760), seq: 3 }), BusMa(13_600), BusMa(910), 5000).unwrap();
+    assert!(c1.0 < 13_600, "T_FG=76.0°C must cut ceiling below 13600mA, got {}", c1.0);
+    let c2 = tg.step(Some(TfgStat { ok: true, temp_01c: Temp01C(780), seq: 4 }), BusMa(13_600), BusMa(910), 7000).unwrap();
+    assert!(c2.0 <= c1.0 - 1000, "T_FG=78.0°C must rapidly pull back, c1={} c2={}", c1.0, c2.0);
+    assert_eq!(
+        tg.step(Some(TfgStat { ok: true, temp_01c: Temp01C(780), seq: 4 }), BusMa(13_600), BusMa(910), 25_000),
+        None
+    );
+    assert!(!tg.active);
+
+    // 2. Unified 49.5°C (495) ceiling across BOTH OP13 (OVER_HIGH=510) and MT6993 (OVER_HIGH=500)
+    for model in ["PJZ110", "PLG110"] {
+        let pol = DevicePolicy::from_profile(lookup_profile(model).unwrap(), "6.6-android15-8-4k");
+        let mut cfg = Config::default_for(&pol);
+        assert_eq!(cfg.engage_max_temp, 495);
+        assert_eq!(cfg.engage_resume_temp, 475);
+        assert_eq!(cfg.full_hook_max_temp, 495);
+        cfg.thermal_target = 500;
+        assert_eq!(cfg.validate_for(&pol).unwrap_err().detail, "THERMAL_TARGET");
+        cfg.thermal_target = 495;
+        assert!(cfg.validate_for(&pol).is_ok());
+        // Legacy v2.3.0 config migration: 500 auto-clamps cleanly to 495 on sanitize_for
+        cfg.thermal_target = 500;
+        cfg.engage_max_temp = 500;
+        cfg.full_hook_max_temp = 500;
+        cfg.sanitize_for(&pol);
+        assert_eq!(cfg.thermal_target, 450);
+        assert_eq!(cfg.engage_max_temp, 495);
+        assert_eq!(cfg.full_hook_max_temp, 495);
+    }
+
+    // 3. Unified SVOOC_CV_ENABLE=1 on ADSP PJZ110:
+    //    - Enters AdspVoocAssist (VOOC_CURR + COOL_DOWN=0 + svooc_warm=49.5C + shell_back), NEVER touches FV_MAX or svooc_full
+    //    - Anti-windup anchors ith_cur near live ibat_ibus when warming toward THERMAL_TARGET
+    //    - At SOC >= 76%, ceiling is strictly non-increasing (matching stock pre_ret_info ratchet)
+    //    - Releases ALL cleanly at 49.5°C (495) and resumes at <= 47.5°C (475)
+    let (base, env) = make_temp_env("adsp_vooc_unified_495");
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    fs::create_dir_all(env.vot_dir.join("VOOC_CURR")).unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_val"), "0\n").unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_active"), "0\n").unwrap();
+    fs::write(
+        &env.conf_path,
+        "THERMAL_TARGET=460\nVOOC_ENABLE=1\nSVOOC_CV_ENABLE=1\nSHELL_TEMP_INJECT=1\nSHELL_TEMP_INJECT_VAL=360\n",
+    )
+    .unwrap();
+
+    fs::write(env.cvchg_param_dir.join("tfg_stat"), "1 695 8\n").unwrap();
+    let (rc, st_txt) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st_txt.contains("CAPS_ADSP_VOOC_ASSIST=1\n"), "{}", st_txt);
+    assert!(st_txt.contains("TFG_STAT=1 695 8\n"), "{}", st_txt);
+    assert!(st_txt.contains("POLICY_ENGAGE_MAX_TEMP=495\n"), "{}", st_txt);
+
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    assert!(ctl.engine.caps.supports_adsp_vooc_assist());
+
+    let mk_obs = |now_ms: u64, soc: i64, temp: i64, ibat: i64, ks: Option<i64>| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        kernel_safety: KernelSafetyParseResult {
+            vote: ks.map(|ma| KernelSafetyVote {
+                voter: "BAD_SUBBOARD_VOTER".to_string(),
+                limit: BusMa(ma),
+                hard_stop: ma == 0,
+            }),
+            malformed_lines: 0,
+            node_missing: false,
+        },
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9000,
+            ui_soc: soc,
+            vbat_mv: 4200,
+            ibat_ma: ibat,
+            batt_temp: temp,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // At 45.0°C on SVOOC(14) (above old 43.8°C cap, below unified 49.5°C): active AdspVoocAssist + svooc_warm + shell_inject!
+    let out1 = ctl.engine.step_tick(&mk_obs(1000, 50, 450, 6000, None));
+    assert!(ctl.engine.is_adsp_assist());
+    assert!(out1.hw.hooks.svooc_warm, "ADSP assist must arm svooc_warm_hook (49.5°C)");
+    assert!(!out1.hw.hooks.svooc_full && !out1.hw.hooks.full && !out1.hw.hooks.ladder);
+    assert_eq!(out1.hw.hooks.shell_inject_val, Some(360));
+    match out1.hw.control {
+        ControlOut::AdspAssist { vooc_curr_ma } => assert!(vooc_curr_ma >= 8000),
+        other => panic!("expected AdspAssist, got {:?}", other),
+    }
+    ctl.apply_tick_output(out1);
+    assert_eq!(fs::read_to_string(env.vot_dir.join("VOOC_CURR/force_active")).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(env.vot_dir.join("COOL_DOWN/force_active")).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(env.vot_dir.join("FV_MAX/force_active")).unwrap().trim(), "0");
+
+    // Anti-windup anchor: when live ibat drops to 4000mA (ADSP curve) and temp approaches 46.0°C, ith_cur anchors near 4600mA
+    let out_aw = ctl.engine.step_tick(&mk_obs(2000, 70, 456, 4000, None));
+    match out_aw.hw.control {
+        ControlOut::AdspAssist { vooc_curr_ma } => {
+            assert!(
+                vooc_curr_ma <= 4600,
+                "anti-windup must anchor ADSP VOOC_CURR near ibat+600 (<=4600mA), got {}",
+                vooc_curr_ma
+            );
+        }
+        other => panic!("expected AdspAssist, got {:?}", other),
+    }
+
+    // At SOC >= 76% (ratchet zone), cooling down does NOT raise VOOC_CURR ceiling back up
+    let mut prev_ma = match out_aw.hw.control {
+        ControlOut::AdspAssist { vooc_curr_ma } => vooc_curr_ma,
+        _ => unreachable!(),
+    };
+    for step in 1..=25u64 {
+        let out_r = ctl.engine.step_tick(&mk_obs(2000 + step * 1000, ADSP_VOOC_RATCHET_SOC + 4, 410, prev_ma, None));
+        if let ControlOut::AdspAssist { vooc_curr_ma } = out_r.hw.control {
+            assert!(
+                vooc_curr_ma <= prev_ma,
+                "at SOC>=76% ADSP thermal ceiling must never creep up ({} -> {})",
+                prev_ma,
+                vooc_curr_ma
+            );
+            prev_ma = vooc_curr_ma;
+        }
+    }
+
+    // VOOC_CURR KernelSafety=2500mA clamps vooc_curr_ma <= 2500
+    let out_ks = ctl.engine.step_tick(&mk_obs(30_000, 60, 430, 4000, Some(2500)));
+    assert_eq!(out_ks.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 2500 });
+
+    // At 49.5°C (495): global step_holds releases ALL (VOOC_CURR, COOL_DOWN, svooc_warm, shell_back) to stock ADSP
+    let out_ht = ctl.engine.step_tick(&mk_obs(31_000, 60, 495, 4000, None));
+    assert!(ctl.engine.is_high_temp_hold());
+    assert!(matches!(out_ht.hw.control, ControlOut::Released { .. }));
+    assert!(!out_ht.hw.hooks.svooc_warm);
+    assert!(out_ht.hw.hooks.shell_inject_val.is_none());
+    ctl.apply_tick_output(out_ht);
+    assert_eq!(fs::read_to_string(env.vot_dir.join("VOOC_CURR/force_active")).unwrap().trim(), "0");
+
+    // Resumes cleanly once cooled <= 47.5°C (475)
+    let out_res = ctl.engine.step_tick(&mk_obs(36_000, 60, 475, 4000, None));
+    assert!(ctl.engine.is_adsp_assist());
+    assert!(matches!(out_res.hw.control, ControlOut::AdspAssist { .. }));
+
+    // Regression: wired_online=0 while usb_online=true (protocol drop/re-negotiation) MUST release AdspVoocAssist!
+    let mut offline_obs = mk_obs(37_000, 60, 460, 0, None);
+    offline_obs.batt.as_mut().unwrap().wired_online = 0;
+    let out_drop = ctl.engine.step_tick(&offline_obs);
+    assert!(
+        !ctl.engine.is_adsp_assist(),
+        "step_offline must release AdspVoocAssist on wired_online=0 && usb_online=true"
+    );
+    assert!(matches!(out_drop.hw.control, ControlOut::Released { .. }));
+    assert!(!out_drop.hw.hooks.svooc_warm && out_drop.hw.hooks.shell_inject_val.is_none());
+    ctl.apply_tick_output(out_drop);
+    assert_eq!(fs::read_to_string(env.vot_dir.join("VOOC_CURR/force_active")).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string(env.vot_dir.join("COOL_DOWN/force_active")).unwrap().trim(), "0");
+
+    let _ = fs::remove_dir_all(&base);
 }

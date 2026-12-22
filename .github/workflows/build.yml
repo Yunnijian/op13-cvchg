@@ -363,6 +363,14 @@ jobs:
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
           KMI_REPORT="$(cat 产物/KMI_MATRIX_REPORT.md)"
+          IS_PRERELEASE=false
+          TITLE_SUFFIX=""
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE=true
+            TITLE_SUFFIX=" [Pre-release]"
+            PRERELEASE_ARGS=(--prerelease)
+          fi
           cat > release_notes.md <<EOF
           ## cvchg ${TAG} — 欧加系多机型 Rust 统一恒压充电控制模块（多 KMI 通用版）
 
@@ -379,9 +387,10 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "cvchg ${TAG} (Universal Multi-KMI Rust)" --notes-file release_notes.md
+            gh release edit "$TAG" --title "cvchg ${TAG} (Universal Multi-KMI Rust)${TITLE_SUFFIX}" --notes-file release_notes.md --prerelease="$IS_PRERELEASE"
           else
             gh release create "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt \
-              --title "cvchg ${TAG} (Universal Multi-KMI Rust)" \
-              --notes-file release_notes.md
+              --title "cvchg ${TAG} (Universal Multi-KMI Rust)${TITLE_SUFFIX}" \
+              --notes-file release_notes.md \
+              "${PRERELEASE_ARGS[@]}"
           fi

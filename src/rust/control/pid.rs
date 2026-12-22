@@ -380,6 +380,7 @@ pub struct RegInput<'a> {
     pub v_high_ok: bool,
     pub cv_only: bool,
     pub cap: BusMa,
+    pub tfg_protect: Option<BusMa>,
     pub thermal_ceil: BusMa,
     pub pps_env: Option<BusMa>,
     pub kernel_safety: Option<BusMa>,
@@ -650,6 +651,7 @@ impl PidState {
         let cand = self.generate_stage_a_candidate(inp);
         let votes = StageBVotes {
             cap: Some(inp.cap),
+            tfg_protect: inp.tfg_protect,
             thermal: Some(inp.thermal_ceil),
             pps_env: inp.pps_env,
             kernel_safety: inp.kernel_safety,

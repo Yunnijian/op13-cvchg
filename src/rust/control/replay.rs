@@ -457,6 +457,7 @@ fn replay_csv_records(
         plc_on: false,
         plc_status: "0".to_string(),
         warm_stat: None,
+        svooc_stat: None,
     });
 
     let ufcs_mw = infer_power_mw(&parsed.rows, 15, meta, policy.cap_max.0);
@@ -506,6 +507,8 @@ fn replay_csv_records(
             cpa_power: power_mw,
             adapter_imax: 0,
             warm_stat: None,
+            svooc_stat: None,
+            tfg_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
             plc_status: if row.note == "PLC_BYPASS" {
@@ -648,6 +651,7 @@ fn replay_csv_counterfactual(
         plc_on: false,
         plc_status: "0".to_string(),
         warm_stat: None,
+        svooc_stat: None,
     });
 
     let ufcs_mw = infer_power_mw(&parsed.rows, 15, meta, policy.cap_max.0);
@@ -798,6 +802,8 @@ fn replay_csv_counterfactual(
             cpa_power: power_mw,
             adapter_imax: 0,
             warm_stat: None,
+            svooc_stat: None,
+            tfg_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
             plc_status: if row.note == "PLC_BYPASS" {
@@ -816,7 +822,7 @@ fn replay_csv_counterfactual(
 
         sim_chg_disabled = out.hw.chg_disable;
         match out.hw.control {
-            ControlOut::Released { .. } => {
+            ControlOut::Released { .. } | ControlOut::AdspAssist { .. } => {
                 sim_forces_active = false;
             }
             ControlOut::Active { bus_ma, .. } => {

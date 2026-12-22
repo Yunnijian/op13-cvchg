@@ -14,8 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device::{PlatformCaps, ProtoDisableMode};
 
-pub const MODULE_VERSION: &str = "v2.3.0";
+pub const MODULE_VERSION: &str = "v2.4.0-beta.1";
 pub const UFCS_CAP_MAX: i64 = 13700;
+/// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
+pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;
 
 /// Control-plane votables cleared during routine releases (`PROTO_LOST`, `BUS_DROP`,
 /// `PLC_BYPASS`, `DONE_FULL`, pre-start/pre-wait cleanup). Never touches `PROTO_DISABLE_NODES`.
@@ -402,6 +404,10 @@ impl SysEnv {
 
     pub fn batt_num_cache_file(&self) -> PathBuf {
         self.mod_dir.join("logs/.batt_num")
+    }
+
+    pub fn voocphy_support_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.voocphy_support")
     }
 
     pub fn ko_guard_file(&self) -> PathBuf {
@@ -1226,7 +1232,15 @@ pub fn clear_kernel_hooks(env: &SysEnv) {
     if env.dry_run {
         return;
     }
-    for param in &["full_hook", "ladder_hook", "warm_hook", "pdo_hook"] {
+    for param in &[
+        "full_hook",
+        "ladder_hook",
+        "warm_hook",
+        "pdo_hook",
+        "svooc_ibus_ma",
+        "svooc_full_hook",
+        "svooc_warm_hook",
+    ] {
         let p = env.cvchg_param_dir.join(param);
         if p.exists() {
             let _ = write_raw_line(&p, "0");

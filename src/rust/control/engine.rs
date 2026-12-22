@@ -9,15 +9,15 @@ use crate::control::pid::{
     GaugeTracker, PidState, RegInput, COOL_TEMP_MAX_01C, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
 use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput};
-use crate::control::thermal::{ThermalInput, ThermalState};
+use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
-    compute_eff_thresholds_full, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
+    compute_eff_thresholds_full, effective_temp_bounds_with_svooc, eval_timer_reset_throttle,
     need_ladder_hook, should_conservative_engage, EffThresholds, FullTermOutcome, FullTermSample,
     FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, SustainedPeakTracker,
-    TempBounds, WarmStat,
+    SvoocStat, TempBounds, TfgStat, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
-use crate::power::cap_for_proto_with_imax;
+use crate::power::cap_for_proto_full;
 use crate::sys::{is_valid_cell_vbat_mv, BatteryLog, MODULE_VERSION};
 use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
@@ -26,6 +26,8 @@ pub const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
 /// Adaptive session CV voltage backoff (mV) applied after a 1st FAILSAFE recovery
 /// to widen headroom below `failsafe` on marginal/aging cells without affecting healthy sessions.
 pub const FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV: i64 = 20;
+/// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
+pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
 
 pub fn compute_failsafe_derate_cap(
     trip_ibus: i64,
@@ -94,6 +96,7 @@ pub struct StartupObs {
     pub plc_on: bool,
     pub plc_status: String,
     pub warm_stat: Option<WarmStat>,
+    pub svooc_stat: Option<SvoocStat>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,10 +104,13 @@ pub struct HealthSample {
     pub puc_stat: Option<String>,
     pub warm_stat_raw: Option<String>,
     pub pdo_stat: Option<String>,
+    pub svooc_stat_raw: Option<String>,
     pub ladder_hook_on: bool,
     pub full_hook_on: bool,
     pub warm_hook_on: bool,
     pub pdo_hook_on: bool,
+    pub svooc_full_on: bool,
+    pub svooc_warm_on: bool,
     pub shell_inject_on: bool,
 }
 
@@ -117,6 +123,8 @@ pub struct TickObs {
     pub cpa_power: i64,
     pub adapter_imax: i64,
     pub warm_stat: Option<WarmStat>,
+    pub svooc_stat: Option<SvoocStat>,
+    pub tfg_stat: Option<TfgStat>,
     pub cvchg_loaded: bool,
     pub plc_on: bool,
     pub plc_status: String,
@@ -135,6 +143,8 @@ impl Default for TickObs {
             cpa_power: 0,
             adapter_imax: 0,
             warm_stat: None,
+            svooc_stat: None,
+            tfg_stat: None,
             cvchg_loaded: true,
             plc_on: false,
             plc_status: String::new(),
@@ -161,6 +171,10 @@ pub struct CsvRowData {
 pub enum ControlOut {
     Released { clear_proto_disables: bool },
     Active { proto: FastProto, bus_ma: i64, force_write: bool },
+    /// ADSP SVOOC AP-side thermal/warm assist: drives only `VOOC_CURR` + `COOL_DOWN=0` (with
+    /// optional `svooc_warm_hook` 49.5°C & `shell_back` injection; never touches `FV_MAX`,
+    /// `GAUGE_UPDATE`, or `full`/`ladder`/`pdo`/`svooc_full`).
+    AdspAssist { vooc_curr_ma: i64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,13 +184,15 @@ pub struct DesiredHooks {
     pub ladder_mv: i64,
     pub warm: bool,
     pub pdo: bool,
+    pub svooc_full: bool,
+    pub svooc_warm: bool,
     pub shell_inject_val: Option<i64>,
 }
 
 impl DesiredHooks {
     #[cfg(test)]
     pub const fn any_kernel_hook(self) -> bool {
-        self.full || self.ladder || self.warm || self.pdo
+        self.full || self.ladder || self.warm || self.pdo || self.svooc_full || self.svooc_warm
     }
 }
 
@@ -324,17 +340,27 @@ impl ActiveSession {
     }
 }
 
+/// Pure-userspace thermal-assist state for Qualcomm ADSP SVOOC (no PID, no kernel hooks).
+#[derive(Clone, Debug)]
+pub struct AdspAssistSession {
+    pub vooc_curr_ma: BusMa,
+    pub ceiling: BusMa,
+    pub safety_shadow: KernelSafetyShadowTracker,
+}
+
 #[derive(Clone, Debug)]
 pub enum ChargePhase {
     Idle,
     Hold(HoldState),
     Active(Box<ActiveSession>),
+    AdspVoocAssist(Box<AdspAssistSession>),
 }
 
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionMemory {
     pub thermal: ThermalState,
+    pub tfg_guard: TfgGuardState,
     pub dropped_to_5v: bool,
     pub drop_count: i64,
     pub last_drop_ms: u64,
@@ -441,6 +467,10 @@ impl ControlEngine {
         matches!(self.phase, ChargePhase::Active(_))
     }
 
+    pub fn is_adsp_assist(&self) -> bool {
+        matches!(self.phase, ChargePhase::AdspVoocAssist(_))
+    }
+
     pub fn is_failsafe_latched(&self) -> bool {
         matches!(self.phase, ChargePhase::Hold(HoldState::FailsafeLatch))
     }
@@ -464,6 +494,7 @@ impl ControlEngine {
             ChargePhase::Hold(HoldState::DropLatched) => "drop_latched",
             ChargePhase::Active(a) if a.cv_stage.is_cv_only() => "cv_only",
             ChargePhase::Active(_) => "engaged",
+            ChargePhase::AdspVoocAssist(_) => "adsp_assist",
             ChargePhase::Idle if self.session.failsafe_trip_count >= FAILSAFE_MAX_TRIPS => {
                 "failsafe_latched"
             }
@@ -484,6 +515,13 @@ impl ControlEngine {
                 a.cv_stage.is_cv_only(),
                 a.target.0,
                 if a.ceiling.0 > 0 { a.ceiling.0 } else { self.session.thermal.ceil },
+                if self.session.thermal.init { self.session.thermal.pred } else { self.batt.batt_temp },
+            ),
+            ChargePhase::AdspVoocAssist(adsp) => (
+                false,
+                false,
+                0,
+                adsp.vooc_curr_ma.0,
                 if self.session.thermal.init { self.session.thermal.pred } else { self.batt.batt_temp },
             ),
             _ => (false, false, 0, 0, 0),
@@ -546,9 +584,59 @@ impl ControlEngine {
         }
     }
 
-    pub fn temp_bounds(&self, warm_stat: Option<&WarmStat>) -> TempBounds {
+    pub fn temp_bounds(
+        &self,
+        warm_stat: Option<&WarmStat>,
+        svooc_stat: Option<&SvoocStat>,
+    ) -> TempBounds {
         let proto = FastProto::from_chgtype(self.batt.charge_type).map(FastProto::chgtype);
-        effective_temp_bounds_for_proto(&self.cfg, &self.policy, warm_stat, proto)
+        effective_temp_bounds_with_svooc(&self.cfg, &self.policy, warm_stat, svooc_stat, proto)
+    }
+
+    /// Authoritative protocol eligibility gate: UFCS/PPS require votable support;
+    /// SVOOC(14) additionally requires `VOOC_ENABLE=1`, explicit `SVOOC_CV_ENABLE=1`,
+    /// AP VOOCPHY hardware (DT 2/3, or runtime `ap_seen > 0` when DT is absent — never when DT=1 ADSP),
+    /// loaded `cvchg.ko`, and verified kernel `svooc_stat` hooks.
+    pub fn proto_eligible(
+        &self,
+        proto: FastProto,
+        cvchg_loaded: bool,
+        svooc_stat: Option<&SvoocStat>,
+    ) -> bool {
+        match proto {
+            FastProto::Ufcs => self.caps.has_ufcs_curr,
+            FastProto::Pps => self.caps.has_pps_curr,
+            FastProto::Svooc => {
+                let ap_ok = self.caps.has_ap_voocphy
+                    || (!self.caps.ap_voocphy_known_adsp
+                        && svooc_stat.is_some_and(|s| s.hooks_ready() && s.ap_seen > 0));
+                self.cfg.vooc_enable == 1
+                    && self.cfg.svooc_cv_enable == 1
+                    && ap_ok
+                    && cvchg_loaded
+                    && svooc_stat.is_some_and(SvoocStat::hooks_ready)
+            }
+        }
+    }
+
+    /// Unified OEM safety ceiling combining `*_CURR/status` safety voters and SVOOC slave-CP fault latch.
+    fn effective_kernel_safety(proto: FastProto, obs: &TickObs) -> Option<BusMa> {
+        let vot_ks = obs
+            .kernel_safety
+            .vote
+            .as_ref()
+            .map(|v| BusMa(v.limit.0.max(0)));
+        let cp_ks = if proto == FastProto::Svooc {
+            obs.svooc_stat.as_ref().and_then(SvoocStat::cp_fault_cap_ma)
+        } else {
+            None
+        };
+        match (vot_ks, cp_ks) {
+            (Some(v), Some(c)) => Some(BusMa(v.0.min(c.0))),
+            (Some(v), None) => Some(v),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
     }
 
     pub fn refresh_eff(&mut self, cvchg_loaded: bool) {
@@ -569,37 +657,101 @@ impl ControlEngine {
     pub fn desired_hw(
         &self,
         warm_stat: Option<&WarmStat>,
+        svooc_stat: Option<&SvoocStat>,
         cvchg_loaded: bool,
         force_write: bool,
     ) -> DesiredHw {
-        let tb = self.temp_bounds(warm_stat);
+        let tb = self.temp_bounds(warm_stat, svooc_stat);
         let ht = self.is_high_temp_hold();
         let fs = self.is_failsafe_latched();
         let eff_cap = self.effective_cap_ma();
 
-        let control = match &self.phase {
-            ChargePhase::Active(a) => ControlOut::Active {
-                proto: a.proto,
-                bus_ma: a.proto.quantize_current(a.target.0, a.cv_stage.is_cv_only(), eff_cap),
-                force_write,
-            },
-            _ => ControlOut::Released {
-                clear_proto_disables: ht,
-            },
+        let (control, svooc_hard_stopped) = match &self.phase {
+            ChargePhase::Active(a) => {
+                let q_cap = if a.last_win_voter == Some(VoteSource::KernelSafety) {
+                    if eff_cap > 0 {
+                        eff_cap.min(a.target.0.max(0))
+                    } else {
+                        a.target.0.max(0)
+                    }
+                } else {
+                    eff_cap
+                };
+                let bus_ma =
+                    a.proto
+                        .quantize_current(a.target.0, a.cv_stage.is_cv_only(), q_cap);
+                // Fail-closed semantic guard for SVOOC: `svooc_ibus_ma=0` means passthrough release
+                // and `1..299` returns `-EINVAL`. When safety arbitration drives SVOOC below its
+                // representable minimum (e.g. OEM hard-stop `v == 0` or `v < 300`), release to stock
+                // so OEM `VOOC_CURR` / `VOOC_DISABLE` protection executes unimpeded.
+                if a.target.0 < a.proto.min_active_bus_ma() || bus_ma < a.proto.min_active_bus_ma()
+                {
+                    (
+                        ControlOut::Released {
+                            clear_proto_disables: ht,
+                        },
+                        true,
+                    )
+                } else {
+                    (
+                        ControlOut::Active {
+                            proto: a.proto,
+                            bus_ma,
+                            force_write,
+                        },
+                        false,
+                    )
+                }
+            }
+            ChargePhase::AdspVoocAssist(adsp) => (
+                ControlOut::AdspAssist {
+                    vooc_curr_ma: adsp.vooc_curr_ma.0,
+                },
+                false,
+            ),
+            _ => (
+                ControlOut::Released {
+                    clear_proto_disables: ht,
+                },
+                false,
+            ),
         };
 
-        let allow = matches!(&self.phase, ChargePhase::Active(_))
-            && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
-            && self.batt.batt_temp < tb.full_hook_max.0
+        let active_proto = self.active().map(|a| a.proto);
+        let adsp_assist_on = matches!(self.phase, ChargePhase::AdspVoocAssist(_));
+        let cur_proto = FastProto::from_chgtype(self.batt.charge_type);
+        let temp_ok_for_hooks =
+            self.batt.batt_temp >= LOW_TEMP_HOLD_01C && self.batt.batt_temp < tb.full_hook_max.0;
+        let allow_ufcs_pps = matches!(active_proto, Some(FastProto::Ufcs | FastProto::Pps))
+            && temp_ok_for_hooks
             && self.caps.supports_proto(self.batt.charge_type);
+        let allow_svooc = active_proto == Some(FastProto::Svooc)
+            && !svooc_hard_stopped
+            && temp_ok_for_hooks
+            && self.proto_eligible(FastProto::Svooc, cvchg_loaded, svooc_stat);
+
         let warm_allow = self.batt.wired_online == 1
             && !matches!(self.phase, ChargePhase::Hold(_))
-            && self.batt.charge_type != 14
+            && cur_proto != Some(FastProto::Svooc)
             && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
             && self.batt.batt_temp < tb.engage_max.0
             && self.batt.batt_temp < tb.full_hook_max.0;
+        let svooc_warm_allow = self.batt.wired_online == 1
+            && !matches!(self.phase, ChargePhase::Hold(_))
+            && !svooc_hard_stopped
+            && cur_proto == Some(FastProto::Svooc)
+            && (self.proto_eligible(FastProto::Svooc, cvchg_loaded, svooc_stat)
+                || (adsp_assist_on && cvchg_loaded))
+            && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
+            && self.batt.batt_temp < tb.engage_max.0
+            && self.batt.batt_temp < tb.full_hook_max.0;
+        let adsp_shell_allow = adsp_assist_on
+            && self.batt.wired_online == 1
+            && !matches!(self.phase, ChargePhase::Hold(_))
+            && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
+            && self.batt.batt_temp < tb.engage_max.0;
         let ladder_dead = self.active().is_some_and(|a| a.ladder_dead);
-        let want_ladder = allow
+        let want_ladder = allow_ufcs_pps
             && cvchg_loaded
             && self.cfg.ladder_hook_enable == 1
             && !ladder_dead
@@ -613,12 +765,14 @@ impl ControlEngine {
             fv_target: self.cfg.fv_target,
             gauge_rate: self.cfg.gauge_rate,
             hooks: DesiredHooks {
-                full: allow && self.cfg.full_hook_enable == 1,
+                full: allow_ufcs_pps && self.cfg.full_hook_enable == 1,
                 ladder: want_ladder,
                 ladder_mv: self.eff.ladder_mv,
                 warm: warm_allow,
-                pdo: allow && self.batt.charge_type == 15,
-                shell_inject_val: (warm_allow
+                pdo: allow_ufcs_pps && self.batt.charge_type == 15,
+                svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
+                svooc_warm: svooc_warm_allow,
+                shell_inject_val: ((warm_allow || svooc_warm_allow || adsp_shell_allow)
                     && self.cfg.shell_temp_inject == 1
                     && self.caps.has_shell_back_tz)
                     .then_some(self.cfg.shell_temp_inject_val),
@@ -652,7 +806,12 @@ impl ControlEngine {
         sleep_ms: u64,
         force_write: bool,
     ) -> TickOutput {
-        let hw = self.desired_hw(obs.warm_stat.as_ref(), obs.cvchg_loaded, force_write);
+        let hw = self.desired_hw(
+            obs.warm_stat.as_ref(),
+            obs.svooc_stat.as_ref(),
+            obs.cvchg_loaded,
+            force_write,
+        );
         let has_timer_reset = events
             .iter()
             .any(|e| matches!(e, TickEvent::TimerReset(_)));
@@ -684,6 +843,7 @@ impl ControlEngine {
             self.session.dropped_to_5v = true;
         } else {
             self.session.thermal.clear_all();
+            self.session.tfg_guard.reset();
             self.session.dropped_to_5v = false;
         }
     }
@@ -731,12 +891,13 @@ impl ControlEngine {
 
     fn update_cap(&mut self, ev: &mut Vec<TickEvent>, obs: &TickObs) {
         let aimax = if self.batt.charge_type == 15 { obs.adapter_imax } else { 0 };
-        match cap_for_proto_with_imax(
+        match cap_for_proto_full(
             self.batt.charge_type,
             obs.adapter_power,
             obs.cpa_power,
             self.cfg.cap_max,
             self.cfg.pps_cap_max,
+            self.cfg.svooc_cap_max,
             aimax,
         ) {
             Some(pc) => {
@@ -745,8 +906,8 @@ impl ControlEngine {
                     Self::log(
                         ev,
                         format!(
-                            "CAP proto={} power={} mW -> {} mA (cap_max={} pps_cap={})",
-                            self.batt.charge_type, pc.power_mw, self.cap_current, self.cfg.cap_max, self.cfg.pps_cap_max
+                            "CAP proto={} power={} mW -> {} mA (cap_max={} pps_cap={} svooc_cap={})",
+                            self.batt.charge_type, pc.power_mw, self.cap_current, self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max
                         ),
                     );
                     self.cap_logged = self.cap_current;
@@ -971,11 +1132,11 @@ impl ControlEngine {
 
     pub fn init_session(&mut self, obs: &StartupObs) -> (DesiredHw, Vec<TickEvent>) {
         let mut ev = Vec::new();
-        let tb = self.temp_bounds(obs.warm_stat.as_ref());
+        let tb = self.temp_bounds(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref());
         Self::log(
             &mut ev,
             format!(
-                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} div={}",
+                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} svooc_cap={} div={}",
                 MODULE_VERSION, self.policy.model, self.policy.cell_series.as_str(),
                 self.policy.soc_vendor.as_str(), self.policy.kmi_key, self.policy.profile_label,
                 u8::from(obs.dry_run), self.cfg.thermal_target, self.cfg.derate_floor_ma,
@@ -983,9 +1144,10 @@ impl ControlEngine {
                 self.cfg.fv_target, self.cfg.hard_red, self.cfg.failsafe,
                 self.cfg.failsafe_hold_ticks, tb.engage_max.0, tb.engage_resume.0,
                 self.cfg.soc_cv_only, self.cfg.vbat_cv_only, self.cfg.ufcs_enable,
-                self.cfg.vooc_enable, self.cfg.pps_enable, self.cfg.bypass_force_buck,
+                self.cfg.vooc_enable, self.cfg.pps_enable, self.cfg.svooc_cv_enable,
+                u8::from(self.caps.has_ap_voocphy), self.cfg.bypass_force_buck,
                 self.cfg.ladder_hook_enable, self.cfg.ladder_mv_margin, self.cfg.full_hook_enable,
-                self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.votable_div
+                self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max, self.cfg.votable_div
             ),
         );
         Self::log(&mut ev, "STARTUP_CLEANUP stale forces".to_string());
@@ -1034,7 +1196,7 @@ impl ControlEngine {
         }
         self.ladder_health_ms = obs.now_ms;
         self.session.last_drop_ms = obs.now_ms;
-        (self.desired_hw(obs.warm_stat.as_ref(), false, false), ev)
+        (self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), false, false), ev)
     }
 
     pub fn finish_timer_reset(
@@ -1116,7 +1278,7 @@ impl ControlEngine {
         if let Some(early) = self.step_failsafe(obs, &mut ev) {
             return early;
         }
-        let tb = self.temp_bounds(obs.warm_stat.as_ref());
+        let tb = self.temp_bounds(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref());
         if let Some(early) = self.step_holds(obs, tb, &mut ev) {
             return early;
         }
@@ -1195,14 +1357,16 @@ impl ControlEngine {
                 Self::log(
                     ev,
                     format!(
-                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}]",
+                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sv_full={} sv_warm={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}]",
                         u8::from(hs.ladder_hook_on), u8::from(hs.full_hook_on), u8::from(hs.warm_hook_on),
-                        u8::from(hs.pdo_hook_on), u8::from(hs.shell_inject_on),
+                        u8::from(hs.pdo_hook_on), u8::from(hs.svooc_full_on), u8::from(hs.svooc_warm_on),
+                        u8::from(hs.shell_inject_on),
                         u8::from(matches!(self.phase, ChargePhase::Hold(HoldState::PlcBypass { .. }))),
                         b.charge_type, b.batt_temp, b.ui_soc,
                         hs.puc_stat.as_deref().unwrap_or(""),
                         hs.warm_stat_raw.as_deref().unwrap_or(""),
-                        hs.pdo_stat.as_deref().unwrap_or("")
+                        hs.pdo_stat.as_deref().unwrap_or(""),
+                        hs.svooc_stat_raw.as_deref().unwrap_or("")
                     ),
                 );
                 if let Some(ref ps) = hs.puc_stat {
@@ -1223,7 +1387,7 @@ impl ControlEngine {
             self.enter_phase(ChargePhase::Idle, false);
         }
         TickOutput {
-            hw: self.desired_hw(obs.warm_stat.as_ref(), obs.cvchg_loaded, false),
+            hw: self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false),
             events: std::mem::take(ev),
             sleep_ms: 0,
             exit_code: Some(1),
@@ -1233,12 +1397,12 @@ impl ControlEngine {
     fn step_offline(&mut self, obs: &TickObs, usb_str: &str, mut ev: Vec<TickEvent>) -> TickOutput {
         if obs.usb_online != Some(true) {
             self.clean_unplug_exit = true;
-            if self.is_engaged() {
+            if self.is_engaged() || self.is_adsp_assist() {
                 self.enter_phase(ChargePhase::Idle, false);
             }
             Self::log(&mut ev, format!("unplugged (usb_online={}), exit", usb_str));
             return TickOutput {
-                hw: self.desired_hw(obs.warm_stat.as_ref(), obs.cvchg_loaded, false),
+                hw: self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false),
                 events: ev,
                 sleep_ms: 0,
                 exit_code: Some(0),
@@ -1263,7 +1427,7 @@ impl ControlEngine {
             }
             return self.finish_tick(obs, ev, 2000, false);
         }
-        if self.is_engaged() {
+        if self.is_engaged() || self.is_adsp_assist() {
             self.enter_phase(ChargePhase::Idle, false);
             self.session.proto_lost_hits += 1;
             Self::log(
@@ -1415,6 +1579,9 @@ impl ControlEngine {
             if let Some(a) = self.active() {
                 Self::log(ev, format!("HIGH_TEMP_RELEASE temp={} >= {} (proto={}) -> stock", temp, tb.engage_max.0, a.proto.chgtype()));
                 self.csv(ev, "HIGH_TEMP_RELEASE");
+            } else if self.is_adsp_assist() {
+                Self::log(ev, format!("HIGH_TEMP_RELEASE temp={} >= {} (adsp_vooc_assist) -> stock", temp, tb.engage_max.0));
+                self.csv(ev, "HIGH_TEMP_RELEASE");
             }
             if !in_ht || !obs.ht_hold_exists {
                 if !self.is_engaged() {
@@ -1506,7 +1673,11 @@ impl ControlEngine {
         None
     }
 
-    fn step_engage_gates(&mut self, obs: &TickObs, ev: &mut Vec<TickEvent>) -> Option<TickOutput> {
+    fn step_engage_gates(
+        &mut self,
+        obs: &TickObs,
+        ev: &mut Vec<TickEvent>,
+    ) -> Option<TickOutput> {
         let now = obs.now_ms;
 
         // DoneFull auto-resume
@@ -1521,17 +1692,18 @@ impl ControlEngine {
         }
 
         // Post-TIMER_RESET renegotiation grace window
+        let renego_ready = FastProto::from_chgtype(self.batt.charge_type).is_some_and(|p| {
+            self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref()) && self.cap_valid
+        });
         if let ChargePhase::Active(a) = &mut self.phase {
             if a.renegotiate_until_ms != 0 {
-                if now >= a.renegotiate_until_ms || self.batt.charge_type == 14 {
+                if now >= a.renegotiate_until_ms || self.batt.charge_type == FastProto::Svooc.chgtype() {
                     a.renegotiate_until_ms = 0;
-                } else if !(self.caps.supports_proto(self.batt.charge_type) && self.cap_valid) {
+                } else if !renego_ready {
                     return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
                 }
             }
         }
-
-        let ks_limit = obs.kernel_safety.vote.as_ref().map(|v| BusMa(v.limit.0.max(0)));
 
         // Direct protocol switch (drops old ActiveSession automatically)
         if self.last_chgtype == 0 {
@@ -1544,7 +1716,11 @@ impl ControlEngine {
             self.session.ovp_backoff_mv = 0;
             self.session.conservative_pps = false;
             if self.is_engaged() {
-                if let Some(np) = FastProto::from_chgtype(next).filter(|p| self.caps.supports_proto(p.chgtype()) && self.cap_valid) {
+                if let Some(np) = FastProto::from_chgtype(next).filter(|&p| {
+                    self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref())
+                        && self.cap_valid
+                }) {
+                    let ks_limit = Self::effective_kernel_safety(np, obs);
                     let mut fresh = ActiveSession::new(np, now);
                     fresh.gauge.resync_baseline_sample(
                         CellMv(self.batt.vbat_mv), CellMa(self.batt.ibat_ma), self.policy.cell_series, self.v_high_ok(), now,
@@ -1593,14 +1769,25 @@ impl ControlEngine {
         }
 
         // Supported protocol & cap validity filters
-        let proto = FastProto::from_chgtype(self.batt.charge_type).filter(|p| self.caps.supports_proto(p.chgtype()));
+        let proto = FastProto::from_chgtype(self.batt.charge_type)
+            .filter(|&p| self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref()));
         let Some(proto) = proto else {
-            if self.is_engaged() {
+            if self.batt.charge_type == FastProto::Svooc.chgtype()
+                && self.cfg.vooc_enable == 1
+                && self.cfg.svooc_cv_enable == 1
+                && self.caps.supports_adsp_vooc_assist()
+            {
+                return Some(self.step_adsp_vooc_assist(obs, std::mem::take(ev)));
+            }
+            if self.is_engaged() || self.is_adsp_assist() {
                 Self::log(ev, format!("unsupported protocol type={} -> release", self.batt.charge_type));
                 self.enter_phase(ChargePhase::Idle, false);
             }
             return Some(self.finish_tick(obs, std::mem::take(ev), 5000, false));
         };
+        if self.is_adsp_assist() {
+            self.enter_phase(ChargePhase::Idle, false);
+        }
         if !self.cap_valid {
             if self.is_engaged() {
                 Self::log(ev, "cap invalid -> release".to_string());
@@ -1648,6 +1835,7 @@ impl ControlEngine {
 
         self.update_cv_stage(ev, true);
         let cv_stage = self.active().map_or(CvStage::Ramp, |a| a.cv_stage);
+        let ks_limit = Self::effective_kernel_safety(proto, obs);
         let (init_tgt, init_ceil) = self.compute_initial_target(proto, cv_stage, now, ks_limit);
         let eff_cap = self.effective_cap_ma();
         if let Some(a) = self.active_mut() {
@@ -1692,7 +1880,7 @@ impl ControlEngine {
             for line in a.safety_shadow.observe(a.proto.chgtype(), &obs.kernel_safety, a.target) {
                 Self::log(&mut ev, line);
             }
-            obs.kernel_safety.vote.as_ref().map(|v| BusMa(v.limit.0.max(0)))
+            Self::effective_kernel_safety(a.proto, obs)
         };
 
         self.update_cv_stage(&mut ev, false);
@@ -1754,13 +1942,44 @@ impl ControlEngine {
             return self.finish_tick(obs, ev, 0, false);
         }
 
-        // Thermal ceiling & HARD_RED check
+        // Thermal ceiling, read-only T_FG soft-derate guard & HARD_RED check
         let ceiling = self.run_thermal(now);
+        let was_tfg = self.session.tfg_guard.active;
+        let tfg_protect = self.session.tfg_guard.step(
+            obs.tfg_stat,
+            BusMa(eff_cap),
+            BusMa(self.cfg.derate_floor_ma),
+            now,
+        );
+        if !was_tfg && self.session.tfg_guard.active {
+            Self::log(
+                &mut ev,
+                format!(
+                    "TFG_PROTECT on tfg={} pred={} ceil={}mA (OEM TFG_VOTER 80.0C intact)",
+                    self.session.tfg_guard.last_temp,
+                    self.session.tfg_guard.pred_temp,
+                    tfg_protect.map_or(eff_cap, |c| c.0)
+                ),
+            );
+            self.csv(&mut ev, "TFG_PROTECT");
+        } else if was_tfg && !self.session.tfg_guard.active {
+            Self::log(
+                &mut ev,
+                format!(
+                    "TFG_PROTECT cleared tfg={}",
+                    self.session.tfg_guard.last_temp
+                ),
+            );
+        }
+        let eff_thermal_ceil = match tfg_protect {
+            Some(tc) => BusMa(ceiling.0.min(tc.0)),
+            None => ceiling,
+        };
         if let Some(a) = self.active_mut() {
-            a.ceiling = ceiling;
+            a.ceiling = eff_thermal_ceil;
         }
         if self.batt.vbat_mv >= self.eff.hard_red {
-            return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, true);
+            return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, tfg_protect, true);
         }
         if let ChargePhase::Active(a) = &mut self.phase {
             if a.pid.freeze_raise && self.batt.vbat_mv < self.eff.warn {
@@ -1842,30 +2061,33 @@ impl ControlEngine {
             FullTermOutcome::None => {}
         }
 
-        // Immediate KernelSafety / Thermal ceiling clamp
-        if let Some(ks) = kernel_safety {
-            let cur = self.active().expect("active").target;
-            if cur.0 > ks.0 {
-                let next = BusMa(ks.0.min(ceiling.0));
-                if let Some(a) = self.active_mut() {
-                    a.target = next;
-                }
-                self.note_win_voter(&mut ev, VoteSource::KernelSafety, next, true);
-            }
+        // Pre-clamp `a.target` against Stage B upper bounds before `EMERG` / Stage A so overvolt
+        // cutback and PID step start from the active safety/thermal ceiling rather than a stale peak.
+        let mut bound = ceiling;
+        let mut bound_voter = VoteSource::Thermal;
+        if let Some(tc) = tfg_protect.filter(|tc| tc.0 <= bound.0) {
+            bound = tc;
+            bound_voter = VoteSource::TfgProtect;
         }
-        if self.active().expect("active").target.0 > ceiling.0 {
+        if let Some(ks) = kernel_safety.filter(|ks| ks.0 <= bound.0) {
+            bound = ks;
+            bound_voter = VoteSource::KernelSafety;
+        }
+        if self.active().expect("active").target.0 > bound.0 {
             if let Some(a) = self.active_mut() {
-                a.target = ceiling;
+                a.target = bound;
             }
-            self.note_win_voter(&mut ev, VoteSource::Thermal, ceiling, true);
-            Self::log(
-                &mut ev,
-                format!(
-                    "THERMAL t={} pred={} tgt={} ith={} ceiling={} target={}",
-                    self.batt.batt_temp, self.session.thermal.pred, self.cfg.thermal_target,
-                    self.session.thermal.ith_cur, ceiling.0, ceiling.0
-                ),
-            );
+            self.note_win_voter(&mut ev, bound_voter, bound, true);
+            if bound_voter == VoteSource::Thermal {
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "THERMAL t={} pred={} tgt={} ith={} ceiling={} target={}",
+                        self.batt.batt_temp, self.session.thermal.pred, self.cfg.thermal_target,
+                        self.session.thermal.ith_cur, ceiling.0, bound.0
+                    ),
+                );
+            }
         }
 
         // EMERG over-volt_max step-down
@@ -1876,7 +2098,7 @@ impl ControlEngine {
             dt
         };
         if self.batt.vbat_mv > self.eff.volt_max {
-            return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, false);
+            return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, tfg_protect, false);
         }
 
         // Stage A PID / PPS envelope + Stage B Min-Vote arbitration
@@ -1921,6 +2143,7 @@ impl ControlEngine {
                 v_high_ok: v_high,
                 cv_only,
                 cap: BusMa(eff_cap),
+                tfg_protect,
                 thermal_ceil: ceiling,
                 pps_env,
                 kernel_safety,
@@ -1952,8 +2175,111 @@ impl ControlEngine {
         self.note_win_voter(&mut ev, out.win_voter, out.target_current, out.should_write);
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
 
-        let sleep_ms = if self.batt.vbat_mv >= self.eff.stop { 200 } else if self.batt.vbat_mv >= self.eff.warn { 500 } else { 1000 };
+        let sleep_ms = proto.cv_poll_ms(self.batt.vbat_mv, &self.eff);
         self.finish_tick(obs, ev, sleep_ms, out.force_write)
+    }
+
+    /// AP-side thermal-ceiling & 49.5°C warm assist for Qualcomm ADSP SVOOC flagships.
+    /// Leaves ADSP firmware's internal battery voltage curve & full-charge termination untouched;
+    /// drives `VOOC_CURR` via `ThermalState` (with anti-windup anchored near live `ibat_ibus` and
+    /// non-increasing ratchet protection at `SOC >= 76%`), sets `COOL_DOWN=0`, enables `svooc_warm_hook`
+    /// (49.5°C) + optional `shell_back` injection, and releases everything back to stock at `>= 49.5°C`
+    /// (handled uniformly by `step_holds`) or upon 5V drop / `KernelSafety` hard-stop.
+    fn step_adsp_vooc_assist(
+        &mut self,
+        obs: &TickObs,
+        mut ev: Vec<TickEvent>,
+    ) -> TickOutput {
+        let now = obs.now_ms;
+        let temp = self.batt.batt_temp;
+
+        if !self.v_high_ok() || !self.cap_valid || self.cap_current < 500 {
+            if self.is_adsp_assist() {
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "ADSP_VOOC_ASSIST release (vbus={} cap_valid={} cap={})",
+                        self.batt.wired_vbus_mv, self.cap_valid, self.cap_current
+                    ),
+                );
+                self.enter_phase(ChargePhase::Idle, false);
+            }
+            return self.finish_tick(obs, ev, 2000, false);
+        }
+
+        let ks_limit = Self::effective_kernel_safety(FastProto::Svooc, obs);
+        if ks_limit.is_some_and(|v| v.0 < 500) {
+            if self.is_adsp_assist() {
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "ADSP_VOOC_ASSIST safety release (VOOC_CURR safety={:?})",
+                        ks_limit
+                    ),
+                );
+                self.enter_phase(ChargePhase::Idle, false);
+            }
+            return self.finish_tick(obs, ev, 2000, false);
+        }
+
+        let cap = self.effective_cap_ma();
+        let ibat_ibus = self.ibat_ibus();
+        let floor = self.cfg.derate_floor_ma.clamp(500, cap);
+        // Anti-windup headroom anchor: if ADSP's voltage curve already pulled live current well
+        // below `ith_cur`, pull `ith_cur` down near `ibat_ibus + 600mA` when approaching target temp
+        // so downward thermal control takes effect in seconds instead of chewing dead headroom.
+        if self.session.thermal.init
+            && !self.batt.discharging
+            && ibat_ibus.0 > 0
+            && temp >= self.cfg.thermal_target - 8
+            && self.session.thermal.ith_cur > ibat_ibus.0 + 600
+        {
+            self.session.thermal.ith_cur = (ibat_ibus.0 + 600).clamp(floor, cap);
+        }
+        // At SOC >= 76%, stock `oplus_vooc_fastchg_work` enforces a monotonic `pre_ret_info` ratchet
+        // (lower-only), so set `cv_only = true` to suppress useless upward ceiling creep.
+        let thermal_ceil = self.session.thermal.step(ThermalInput {
+            temp: Temp01C(temp),
+            cap: BusMa(cap),
+            floor: BusMa(floor),
+            target: Temp01C(self.cfg.thermal_target),
+            now_ms: now,
+            cv_only: self.batt.ui_soc >= ADSP_VOOC_RATCHET_SOC,
+            discharging: self.batt.discharging,
+            v_high_ok: true,
+            ibat_ibus,
+            bypass_anti_windup: false,
+        });
+        let mut vooc_ma = thermal_ceil.0.min(cap);
+        if let Some(ks) = ks_limit {
+            vooc_ma = vooc_ma.min(ks.0);
+        }
+        vooc_ma = ((vooc_ma / 100) * 100).max(500).min(cap);
+
+        if !self.is_adsp_assist() {
+            if self.is_engaged() {
+                self.enter_phase(ChargePhase::Idle, false);
+            }
+            self.phase = ChargePhase::AdspVoocAssist(Box::new(AdspAssistSession {
+                vooc_curr_ma: BusMa(vooc_ma),
+                ceiling: thermal_ceil,
+                safety_shadow: KernelSafetyShadowTracker::default(),
+            }));
+            Self::log(
+                &mut ev,
+                format!(
+                    "ADSP_VOOC_ASSIST on temp={} tgt={} soc={} cap={} vooc_curr={}mA",
+                    temp, self.cfg.thermal_target, self.batt.ui_soc, cap, vooc_ma
+                ),
+            );
+        } else if let ChargePhase::AdspVoocAssist(adsp) = &mut self.phase {
+            for line in adsp.safety_shadow.observe(14, &obs.kernel_safety, BusMa(vooc_ma)) {
+                Self::log(&mut ev, line);
+            }
+            adsp.vooc_curr_ma = BusMa(vooc_ma);
+            adsp.ceiling = thermal_ceil;
+        }
+        self.finish_tick(obs, ev, 1000, false)
     }
 
     fn step_overvolt(
@@ -1962,6 +2288,7 @@ impl ControlEngine {
         mut ev: Vec<TickEvent>,
         ibat_ibus: BusMa,
         kernel_safety: Option<BusMa>,
+        tfg_protect: Option<BusMa>,
         is_hard_red: bool,
     ) -> TickOutput {
         let eff_cap = self.effective_cap_ma();
@@ -1979,6 +2306,7 @@ impl ControlEngine {
             cand,
             StageBVotes {
                 cap: Some(BusMa(eff_cap.max(300))),
+                tfg_protect,
                 thermal: Some(BusMa(ceiling.0.max(300))),
                 pps_env: None,
                 kernel_safety,

@@ -15,6 +15,7 @@ pub const MAX_STEP_EMERG_PCT: i64 = 8;
 pub enum VoteSource {
     KernelSafety,
     Cap,
+    TfgProtect,
     Thermal,
     PpsEnv,
     OverVoltCut,
@@ -26,6 +27,7 @@ impl VoteSource {
         match self {
             VoteSource::KernelSafety => "KERNEL_SAFETY",
             VoteSource::Cap => "CAP",
+            VoteSource::TfgProtect => "TFG_PROTECT",
             VoteSource::Thermal => "THERMAL",
             VoteSource::PpsEnv => "PPS_ENV",
             VoteSource::OverVoltCut => "OVERVOLT_CUT",
@@ -55,6 +57,8 @@ pub struct StageACandidate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageBVotes {
     pub cap: Option<BusMa>,
+    /// Read-only `T_FG` protection-board soft-derate ceiling (keeps 150W safely below 80.0°C `TFG_VOTER`).
+    pub tfg_protect: Option<BusMa>,
     pub thermal: Option<BusMa>,
     pub pps_env: Option<BusMa>,
     /// Active OEM hardware/connector safety upper bound enforced in Stage B (highest priority).
@@ -77,7 +81,7 @@ impl TwoStageArbiter {
     ///
     /// When `candidate.kind` is `PpsHold` or `OverVoltCut`, `votes.pps_env` is excluded so PPS
     /// hysteresis hold windows and emergency cutbacks are not pulled backward by the envelope,
-    /// while `Cap`, `Thermal`, and `KernelSafety` remain strictly enforced.
+    /// while `Cap`, `TfgProtect`, `Thermal`, and `KernelSafety` remain strictly enforced.
     pub fn arbitrate(
         candidate: StageACandidate,
         votes: StageBVotes,
@@ -87,6 +91,7 @@ impl TwoStageArbiter {
         let mut min_val = candidate.target.0.max(0);
         for v in [
             votes.cap,
+            votes.tfg_protect,
             votes.thermal,
             apply_pps_env.then_some(votes.pps_env).flatten(),
             votes.kernel_safety,
@@ -101,6 +106,8 @@ impl TwoStageArbiter {
             VoteSource::KernelSafety
         } else if votes.cap.is_some_and(|v| v.0.max(0) == min_val) {
             VoteSource::Cap
+        } else if votes.tfg_protect.is_some_and(|v| v.0.max(0) == min_val) {
+            VoteSource::TfgProtect
         } else if votes.thermal.is_some_and(|v| v.0.max(0) == min_val) {
             VoteSource::Thermal
         } else if apply_pps_env && votes.pps_env.is_some_and(|v| v.0.max(0) == min_val) {

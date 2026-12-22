@@ -29,13 +29,33 @@
     "4": "DCP 5V",
     "6": "PD (不接管)",
     "8": "PPS",
-    "14": "SVOOC (不接管)",
+    "14": "SVOOC",
     "15": "UFCS"
   };
+
+  function canUseSvoocAccel(d) {
+    if (!d) return false;
+    return d.CAPS_AP_VOOCPHY === "1"
+      ? d.HOOK_LOADED === "1"
+      : d.CAPS_ADSP_VOOC_ASSIST === "1";
+  }
+
+  function liveProtoName(d) {
+    var ct = String((d && d.CHARGE_TYPE) || "0");
+    if (ct === "14") {
+      if (d && d.CFG_SVOOC_CV_ENABLE === "1" && d.CFG_VOOC_ENABLE !== "0") {
+        if (d.CAPS_AP_VOOCPHY === "1") return "SVOOC (AP 加速)";
+        if (d.CAPS_ADSP_VOOC_ASSIST === "1") return "SVOOC (ADSP 温控)";
+      }
+      return "SVOOC (原厂旁路)";
+    }
+    return PROTO_MAP[ct] || ("type=" + ct);
+  }
 
   var PHASE_MAP = {
     engaged:      { text: "模块接管", cls: "ok" },
     cv_only:      { text: "CV 只降不升", cls: "ok" },
+    adsp_assist:  { text: "ADSP 温控解限", cls: "ok" },
     terminated:   { text: "满充待拔线", cls: "ok" },
     done_full:    { text: "满充待拔线", cls: "ok" },
     waiting_plug: { text: "等待插电", cls: "" },
@@ -57,7 +77,7 @@
 
   var ERR_MAP = {
     cvchg_not_loaded: "cvchg 内核模块未加载",
-    invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 50°C",
+    invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C",
     invalid_value: "参数超出安全校验范围，请检查输入",
     fv_lt_setpoint: "FV 节点上限 FV_TARGET 不能小于恒压目标 SETPOINT",
     pps_sp_needs_ladder: "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤4490mV",
@@ -77,6 +97,7 @@
     spawn_error: "后台命令启动失败",
     service_start_failed: "启动控制服务失败，请查看运行日志",
     all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
+    svooc_cv_needs_vooc: "启用 SVOOC 充电加速前，需先保持 SVOOC 协议开启",
     use_set_conf: "请通过配置开关修改内核钩子，禁止直接启用内核节点",
     controller_running: "充电中请先停止接管"
   };
@@ -94,10 +115,11 @@
     ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 450,   false],
     ["DERATE_FLOOR_MA",         "inThermalFloor",     "温控最低电流",             1,  910,   false],
     ["SHELL_TEMP_INJECT_VAL",   "inShellInjectVal",   "自定义注入壳温",           10, 360,   false],
-    ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 500,   false],
-    ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 480,   false],
+    ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 495,   false],
+    ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 475,   false],
     ["CAP_MAX",                 "inCapMax",           "CAP_MAX",                 1,  13700, false],
     ["PPS_CAP_MAX",             "inPpsCapMax",        "PPS_CAP_MAX",             1,  5000,  false],
+    ["SVOOC_CAP_MAX",           "inSvoocCapMax",      "SVOOC_CAP_MAX",           1,  9100,  false],
     ["SOC_CV_ONLY",             "inSocCv",            "SOC_CV_ONLY",             1,  85,    false],
     ["VBAT_CV_ONLY",            "inVbatCv",           "VBAT_CV_ONLY",            1,  4560,  false],
     ["MAX_REENGAGE",            "inMaxReengage",      "MAX_REENGAGE",            1,  3,     false],
@@ -111,7 +133,7 @@
     ["KD",                      "inKd",               "KD",                      1,  6,     false],
     ["TERM_CURR",               "inTermCurr",         "TERM_CURR",               1,  1100,  false],
     ["TERM_SOC",                "inTermSoc",          "TERM_SOC",                1,  100,   false],
-    ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 500,   false],
+    ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 495,   false],
     ["LADDER_MV_MARGIN",        "inLadderMargin",     "LADDER_MV_MARGIN",        1,  15,    false],
     ["RAMP_COARSE_MA",          "inRampCoarse",       "RAMP_COARSE_MA",          1,  500,   false],
     ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  100,   false],
@@ -135,6 +157,7 @@
     ["UFCS_ENABLE",        "ufcsSwitch",        1],
     ["VOOC_ENABLE",        "voocSwitch",        1],
     ["PPS_ENABLE",         "ppsSwitch",         1],
+    ["SVOOC_CV_ENABLE",    "svoocCvSwitch",     0],
     ["TIMER_RESET_ENABLE", "timerResetSwitch",  1],
     ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 0],
     ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
@@ -638,9 +661,10 @@
     var svoocMaxW = num(s.POLICY_SVOOC_MAX_W, 0);
     var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
     var ppsCapMax = num(s.POLICY_PPS_CAP_MAX, 5000);
-    var warmTarget = num(s.POLICY_WARM_TARGET, 500);
+    var svoocCapMax = num(s.POLICY_SVOOC_CAP_MAX, 9100);
+    var warmTarget = num(s.POLICY_WARM_TARGET, 495);
     var overHigh = num(s.POLICY_OVER_HIGH, 510);
-    var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, 500);
+    var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, 495);
     return {
       fvDefault: fvDefault,
       ppsClamp: ppsClamp,
@@ -650,6 +674,7 @@
       svoocMaxW: svoocMaxW,
       ufcsLtSvooc: ufcsLtSvooc,
       ppsCapMax: ppsCapMax,
+      svoocCapMax: svoocCapMax,
       warmTarget: warmTarget,
       overHigh: overHigh,
       engageMaxTemp: engageMaxTemp
@@ -684,7 +709,9 @@
     if (code === "pps_sp_needs_ladder") {
       base = "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV";
     } else if (code === "invalid_temp_bounds") {
-      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
+      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
+    } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
+      base = "目标平衡温度需在 30.0 – 49.5°C 范围内";
     } else {
       base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
     }
@@ -701,12 +728,7 @@
 
     if ($("inPpsCapMax")) $("inPpsCapMax").max = String(pol.ppsCapMax);
     setText("ppsCapMaxSub", "500 – " + pol.ppsCapMax + " mA");
-    if ($("inEngageMaxTemp")) $("inEngageMaxTemp").max = maxTempC;
-    setText("engageMaxTempSub", "35 – " + maxTempC + " °C · 达到即交还原厂");
-    if ($("inFullHookTemp")) $("inFullHookTemp").max = maxTempC;
-    setText("fullHookTempSub", "30 – " + maxTempC + " °C");
-    if ($("inEngageResumeTemp")) $("inEngageResumeTemp").max = maxResumeC;
-    setText("engageResumeTempSub", "30 – " + maxResumeC + " °C · 须低于退回阈值");
+    setText("svoocCapMaxSub", "500 – 12700 mA · 机型标定 " + pol.svoocCapMax + " mA");
     setText("warmDesc", "模块接管期间自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
     setText(
       "hvBaselineDesc",
@@ -827,6 +849,32 @@
       recovered: num(p[7], 0),
       skipped: num(p[8], 0)
     };
+  }
+
+  // svooc_stat = "curr_ok full_ok warm_ok ap_seen req_lvl cp_fault curr_patched full_blocked warm_cap warm_act warm_orig warm_tgt warm_hi [ap_fast pcc_bypass vphy_warm_act]"
+  function parseSvoocStat(d) {
+    var p = String((d && d.SVOOC_STAT) || "").trim().split(/\s+/);
+    if (p.length < 13) {
+      return { valid: false, currOk: false, fullOk: false, warmOk: false, apSeen: 0, reqLvl: 0, cpFault: 0, currPatched: 0, fullBlocked: 0, warmCap: false, warmAct: false, warmOrig: 0, warmTgt: 0, warmHi: 0, apFast: false, pccBypass: false, vphyWarmAct: false };
+    }
+    return {
+      valid: true,
+      currOk: p[0] === "1", fullOk: p[1] === "1", warmOk: p[2] === "1",
+      apSeen: num(p[3], 0), reqLvl: num(p[4], 0), cpFault: num(p[5], 0),
+      currPatched: num(p[6], 0), fullBlocked: num(p[7], 0),
+      warmCap: p[8] === "1", warmAct: p[9] === "1",
+      warmOrig: num(p[10], 0), warmTgt: num(p[11], 0), warmHi: num(p[12], 0),
+      apFast: p.length >= 16 && p[13] === "1",
+      pccBypass: p.length >= 16 && p[14] === "1",
+      vphyWarmAct: p.length >= 16 && p[15] === "1"
+    };
+  }
+
+  // tfg_stat = "ok temp01 seq" (read-only protection-board fuel-gauge die temp; OEM TFG_VOTER cuts at 80.0C)
+  function parseTfgStat(d) {
+    var p = String((d && d.TFG_STAT) || "").trim().split(/\s+/);
+    if (p.length < 3) return { valid: false, ok: false, temp01: 0, seq: 0 };
+    return { valid: true, ok: p[0] === "1", temp01: num(p[1], 0), seq: num(p[2], 0) };
   }
 
   function updateWarmNodePill(pillId, d, isHt) {
@@ -980,7 +1028,7 @@
       (d.CHARGE_TYPE === "8"  && d.CFG_PPS_ENABLE === "0")
     );
     if (protoConflict) {
-      var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
+      var curProtoName = liveProtoName(d);
       if (isHt) {
         pushNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
       } else {
@@ -1025,7 +1073,7 @@
       ? (isDischarging ? (cellSeries + "S 实时包功率 · 净放电") : (cellSeries + "S 实时包功率"))
       : (isDischarging ? "未接入电源 · 电池待机放电" : "未接入电源 · 电池待机"));
 
-    var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
+    var protoName = liveProtoName(d);
     setText("protoChip", "协议 " + protoName);
     setText("uiSocVal", d.UI_SOC || "—");
     setText("realSocVal", d.BATT_SOC || "—");
@@ -1043,6 +1091,9 @@
       if (d.LADDER_HOOK === "1") activeHooks.push("阶梯改写");
       if (d.FULL_HOOK === "1") activeHooks.push("满充拦截(" + fullBlocked(d) + ")");
       if (d.PDO_HOOK === "1") activeHooks.push("PDO 自愈");
+      if (num(d.SVOOC_IBUS_MA, 0) >= 300) activeHooks.push("SVOOC " + d.SVOOC_IBUS_MA + "mA");
+      if (d.SVOOC_FULL_HOOK === "1") activeHooks.push("SVOOC 满充拦截");
+      if (d.SVOOC_WARM_HOOK === "1") activeHooks.push("SVOOC WARM");
       if (activeHooks.length === 1 && d.WARM_HOOK === "1") {
         hookText = "WARM " + warmC + "°C";
       } else if (activeHooks.length > 0) {
@@ -1148,6 +1199,58 @@
     var ufcsDisCap = d.CAPS_UFCS_DISABLE !== "0";
     var voocDisCap = d.CAPS_VOOC_DISABLE !== "0";
     var ppsDisCap  = d.CAPS_PPS_DISABLE  !== "0";
+    var apVphyCap  = d.CAPS_AP_VOOCPHY === "1";
+    var adspAssistCap = d.CAPS_ADSP_VOOC_ASSIST === "1";
+    var svs = parseSvoocStat(d);
+    var svCvOn = d.CFG_SVOOC_CV_ENABLE === "1";
+    var effVoocOn = state.dirty && $("voocSwitch") ? isSwitchOn("voocSwitch") : voocOn;
+    var svCanUse = canUseSvoocAccel(d);
+    if ($("svoocCvSwitch")) $("svoocCvSwitch").disabled = !svCanUse || !effVoocOn;
+    setText("svoocCvTitle", apVphyCap ? "SVOOC 去阶梯加速" : (adspAssistCap ? "SVOOC 温控加速 (ADSP)" : "SVOOC 充电加速"));
+    setText(
+      "svoocCvDesc",
+      apVphyCap
+        ? (!voocOn
+            ? "需先保持上方 SVOOC 协议开启后才可启用实验恒压加速"
+            : "AP 机型：100mA 细步进恒压去阶梯 + 49.5°C 双层温区与温控接管")
+        : (adspAssistCap
+            ? (!voocOn
+                ? "需先保持上方 SVOOC 协议开启后才可启用 ADSP 温控加速"
+                : "ADSP 机型：VOOC_CURR 闭环温控 + 49.5°C 温区协同（保留原厂电芯阶梯；建议配合开启壳温注入解除 38°C+ 壳温降档）")
+            : "当前设备不支持 SVOOC 加速（已自动旁路原厂）")
+    );
+    if ($("svoocCvPill")) {
+      var svEl = $("svoocCvPill");
+      svEl.className = "mini-tag";
+      if (!apVphyCap && !adspAssistCap) {
+        svEl.classList.add("gray");
+        svEl.textContent = "不适用";
+      } else if (!voocOn) {
+        svEl.classList.add("gray");
+        svEl.textContent = "需先开启 SVOOC";
+      } else if (apVphyCap && !ctx.hookLoaded) {
+        svEl.classList.add("gray");
+        svEl.textContent = "需加载内核模块";
+      } else if (apVphyCap && svs.valid && (!svs.currOk || !svs.fullOk)) {
+        svEl.classList.add("amber");
+        svEl.textContent = "探针未就绪";
+      } else if (apVphyCap && num(d.SVOOC_IBUS_MA, 0) >= 300) {
+        svEl.classList.add("green");
+        svEl.textContent = "接管中 " + d.SVOOC_IBUS_MA + "mA";
+      } else if (!apVphyCap && d.CTL_PHASE === "adsp_assist") {
+        svEl.classList.add("green");
+        svEl.textContent = "ADSP 温控中";
+      } else if (svCvOn && ctx.isHt) {
+        svEl.classList.add("amber");
+        svEl.textContent = "高温已退回";
+      } else if (svCvOn) {
+        svEl.classList.add("blue");
+        svEl.textContent = apVphyCap ? "等待 SVOOC 接管" : "等待 SVOOC 接入";
+      } else {
+        svEl.classList.add("gray");
+        svEl.textContent = "未启用(旁路)";
+      }
+    }
     if ($("ufcsSwitch")) $("ufcsSwitch").disabled = !ufcsDisCap;
     if ($("voocSwitch")) $("voocSwitch").disabled = !voocDisCap;
     if ($("ppsSwitch"))  $("ppsSwitch").disabled  = !ppsDisCap;
@@ -1289,6 +1392,54 @@
       }
     }
 
+    if ($("svoocHookState")) {
+      var svsDiag = parseSvoocStat(d);
+      var apCap = d.CAPS_AP_VOOCPHY === "1";
+      var adspCap = d.CAPS_ADSP_VOOC_ASSIST === "1";
+      if (!apCap) {
+        if (adspCap && d.CFG_SVOOC_CV_ENABLE === "1") {
+          renderKvTwoLine(
+            $("svoocHookState"),
+            d.CTL_PHASE === "adsp_assist" ? "ADSP 温控中" : "ADSP 温控 (待命)",
+            (d.SVOOC_WARM_HOOK === "1" ? "49.5°C温区生效" : "VOOC_CURR+壳温协同") + " · 保留原厂阶梯"
+          );
+        } else {
+          renderKvTwoLine($("svoocHookState"), "ADSP 旁路", "可按需开启 ADSP 温控加速");
+        }
+      } else if (!ctx.hookLoaded) {
+        renderKvTwoLine($("svoocHookState"), "未加载", "");
+      } else if (svsDiag.valid && (!svsDiag.currOk || !svsDiag.fullOk)) {
+        renderKvTwoLine($("svoocHookState"), "探针未注册", "见 dmesg");
+      } else {
+        var svMain = num(d.SVOOC_IBUS_MA, 0) >= 300
+          ? ("接管中 " + d.SVOOC_IBUS_MA + "mA")
+          : (d.CFG_SVOOC_CV_ENABLE === "1" ? "等待 SVOOC 接管" : "已就绪 (未开启)");
+        var svSub = "调流 " + svsDiag.currPatched + " · 拦满充 " + svsDiag.fullBlocked +
+          (svsDiag.apFast ? " · 500ms快调" : "") +
+          (svsDiag.pccBypass ? " · PCC旁路" : "") +
+          (svsDiag.vphyWarmAct ? " · 双层温区" : "") +
+          (svsDiag.cpFault > 0 ? (" · CP故障钳" + (svsDiag.cpFault * 100) + "mA") : "");
+        renderKvTwoLine($("svoocHookState"), svMain, svSub);
+      }
+    }
+
+    if ($("tfgState")) {
+      var tfg = parseTfgStat(d);
+      if (!ctx.hookLoaded) {
+        renderKvTwoLine($("tfgState"), "未加载", "需加载内核模块");
+      } else if (!tfg.valid || !tfg.ok) {
+        renderKvTwoLine($("tfgState"), "探针未注册", "见 dmesg");
+      } else if (tfg.seq === 0) {
+        renderKvTwoLine($("tfgState"), "只读就绪", "待 UFCS/PPS 采样");
+      } else {
+        var tfgC = (tfg.temp01 / 10).toFixed(1) + "°C";
+        var tfgSub = tfg.temp01 >= 720
+          ? "主动防断保护中 (红线 80°C)"
+          : ("采样 " + tfg.seq + " · 74–76°C 平滑防断");
+        renderKvTwoLine($("tfgState"), tfgC, tfgSub);
+      }
+    }
+
     var dropCnt = num(d.DROP_COUNT, 0);
     var maxRe = num(d.CFG_MAX_REENGAGE, 3);
     var dropSub = d.CTL_PHASE === "drop_latched" ? "已熔断（降温/5min 恢复）"
@@ -1301,6 +1452,7 @@
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    d.CFG_SVOOC_CV_ENABLE    = d.CFG_SVOOC_CV_ENABLE    === "1" ? "1" : "0";
     d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "0" ? "0" : "1";
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "0" ? "0" : "1";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
@@ -1967,9 +2119,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
+        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -2856,6 +3008,20 @@
           return;
         }
       }
+      function syncSvoocCvWithVooc(voocNextOn) {
+        if (!state.status) return;
+        var svBtn = $("svoocCvSwitch");
+        if (!svBtn) return;
+        if (!voocNextOn) {
+          if (isSwitchOn("svoocCvSwitch")) {
+            setSwitch("svoocCvSwitch", false);
+            toast("已同步关闭待保存的 SVOOC 充电加速");
+          }
+          svBtn.disabled = true;
+        } else {
+          svBtn.disabled = !canUseSvoocAccel(state.status);
+        }
+      }
       if (!nextOn && switchId === "voocSwitch") {
         var pol = getPolicy(state.status);
         if (pol.ufcsLtSvooc) {
@@ -2863,12 +3029,16 @@
             "低 UFCS 机型禁用 SVOOC 提示",
             "当前机型原厂私有 UFCS 上限约 " + pol.ufcsMaxW + "W（" + pol.capMax + "mA），明显低于 SVOOC 的 " + pol.svoocMaxW + "W。禁用 SVOOC 后使用原厂充电器会大幅降速；建议保持 SVOOC 开启或改用第三方 PPS。确定仍要禁用 SVOOC 吗？",
             function () {
+              syncSvoocCvWithVooc(false);
               togglePendingSwitch("voocSwitch");
             },
             false
           );
           return;
         }
+        syncSvoocCvWithVooc(false);
+      } else if (nextOn && switchId === "voocSwitch") {
+        syncSvoocCvWithVooc(true);
       }
       togglePendingSwitch(switchId);
     }
@@ -2876,6 +3046,15 @@
     onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("ufcsSwitch"); });
     onEl("voocSwitch", "click", function () { handleProtoSwitchClick("voocSwitch"); });
     onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("ppsSwitch"); });
+    onEl("svoocCvSwitch", "click", function () {
+      var el = $("svoocCvSwitch");
+      if (!state.status || (el && el.disabled) || !canUseSvoocAccel(state.status)) return;
+      if (!isSwitchOn("voocSwitch")) {
+        toast("启用 SVOOC 充电加速前，需先保持 SVOOC 协议开启");
+        return;
+      }
+      togglePendingSwitch("svoocCvSwitch");
+    });
     onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
     onEl("shellInjectSwitch", "click", function () {
       if (!state.status || state.status.CAPS_SHELL_INJECT === "0" || state.status.SHELL_INJECT_NODE_OK === "0") return;

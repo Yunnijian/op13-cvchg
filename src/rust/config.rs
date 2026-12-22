@@ -8,8 +8,10 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
-use crate::device::DevicePolicy;
-use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv, UFCS_CAP_MAX};
+use crate::device::{DevicePolicy, MAX_SAFE_TEMP_01C};
+use crate::sys::{
+    parse_u64_strict, write_atomic, DirLock, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfError {
@@ -29,8 +31,14 @@ pub struct Config {
     pub ufcs_enable: u8,
     pub vooc_enable: u8,
     pub pps_enable: u8,
+    /// SVOOC(14) acceleration switch (0=stock bypass, 1=enabled):
+    /// - AP VOOCPHY devices: un-stepping + 100mA CC/CV + 49.5°C WARM + thermal PI + shell inject.
+    /// - Qualcomm ADSP devices: pure-userspace `VOOC_CURR` thermal PI (anti-windup, non-increasing at SOC>=76%)
+    ///   + `COOL_DOWN=0` + `svooc_warm_hook` 49.5°C + shell inject (preserves ADSP native cell voltage curve).
+    pub svooc_cv_enable: u8,
     pub cap_max: i64,
     pub pps_cap_max: i64,
+    pub svooc_cap_max: i64,
     pub soc_cv_only: i64,
     pub vbat_cv_only: i64,
     pub setpoint: i64,
@@ -96,8 +104,10 @@ impl Config {
             ufcs_enable: 1,
             vooc_enable: 1,
             pps_enable: 1,
+            svooc_cv_enable: 0,
             cap_max: policy.cap_max.0,
             pps_cap_max: policy.pps_cap_max.0,
+            svooc_cap_max: policy.svooc_cap_max().0,
             soc_cv_only: 85,
             vbat_cv_only: policy.setpoint.0,
             setpoint: policy.setpoint.0,
@@ -177,6 +187,7 @@ impl Config {
             "UFCS_ENABLE" => self.ufcs_enable = parse_bool(val)?,
             "VOOC_ENABLE" => self.vooc_enable = parse_bool(val)?,
             "PPS_ENABLE" => self.pps_enable = parse_bool(val)?,
+            "SVOOC_CV_ENABLE" => self.svooc_cv_enable = parse_bool(val)?,
             "TIMER_RESET_ENABLE" => self.timer_reset_enable = parse_bool(val)?,
             "FULL_HOOK_ENABLE" => self.full_hook_enable = parse_bool(val)?,
             "LADDER_HOOK_ENABLE" => self.ladder_hook_enable = parse_bool(val)?,
@@ -189,6 +200,7 @@ impl Config {
             "ENGAGE_RESUME_TEMP" => self.engage_resume_temp = parse_num(val)?,
             "CAP_MAX" => self.cap_max = parse_num(val)?,
             "PPS_CAP_MAX" => self.pps_cap_max = parse_num(val)?,
+            "SVOOC_CAP_MAX" => self.svooc_cap_max = parse_num(val)?,
             "SOC_CV_ONLY" => self.soc_cv_only = parse_num(val)?,
             "VBAT_CV_ONLY" => self.vbat_cv_only = parse_num(val)?,
             "SETPOINT" => self.setpoint = parse_num(val)?,
@@ -280,11 +292,11 @@ impl Config {
     /// Policy-driven fallback clamping for hand-edited or migrated `cvchg.conf`.
     /// Clamps missing/out-of-range values to `policy` (never hardcodes OP13 4560 mV / 4480 mV / 500).
     pub fn sanitize_for(&mut self, policy: &DevicePolicy) {
-        let max_engage_t = policy.default_engage_max_temp_01c().0;
+        let max_engage_t = MAX_SAFE_TEMP_01C;
         let max_cap = policy.cap_max.0;
         let max_pps_cap = policy.pps_cap_max.0;
 
-        if !(300..=500).contains(&self.thermal_target) {
+        if !(300..=max_engage_t).contains(&self.thermal_target) {
             self.thermal_target = 450;
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
@@ -310,6 +322,12 @@ impl Config {
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
             self.pps_cap_max = max_pps_cap;
+        }
+        if self.svooc_cv_enable > 1 || self.vooc_enable == 0 {
+            self.svooc_cv_enable = 0;
+        }
+        if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
+            self.svooc_cap_max = policy.svooc_cap_max().0;
         }
         if self.soc_cv_only > 100 {
             self.soc_cv_only = 85;
@@ -451,7 +469,7 @@ impl Config {
                 detail: detail.to_string(),
             })
         };
-        let max_engage_t = policy.default_engage_max_temp_01c().0;
+        let max_engage_t = MAX_SAFE_TEMP_01C;
         let max_pps_cap = policy.pps_cap_max.0;
         let pps_val_max = Self::pps_no_ladder_validate_max(policy);
 
@@ -463,6 +481,12 @@ impl Config {
         }
         if self.pps_enable > 1 {
             return err("invalid_value", "PPS_ENABLE");
+        }
+        if self.svooc_cv_enable > 1 {
+            return err("invalid_value", "SVOOC_CV_ENABLE");
+        }
+        if self.vooc_enable == 0 && self.svooc_cv_enable == 1 {
+            return err("svooc_cv_needs_vooc", "SVOOC_CV_ENABLE");
         }
         if self.ufcs_enable == 0 && self.vooc_enable == 0 && self.pps_enable == 0 {
             return err(
@@ -485,7 +509,7 @@ impl Config {
         if self.bypass_force_buck > 1 {
             return err("invalid_value", "BYPASS_FORCE_BUCK");
         }
-        if !(300..=500).contains(&self.thermal_target) {
+        if !(300..=max_engage_t).contains(&self.thermal_target) {
             return err("invalid_value", "THERMAL_TARGET");
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
@@ -508,6 +532,9 @@ impl Config {
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
             return err("invalid_value", "PPS_CAP_MAX");
+        }
+        if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
+            return err("invalid_value", "SVOOC_CAP_MAX");
         }
         if self.soc_cv_only > 100 || !(4000..=4600).contains(&self.vbat_cv_only) {
             return err("invalid_value", "CV_ONLY");
@@ -592,8 +619,8 @@ impl Config {
     }
 
     pub fn emit_cfg_kv(&self) -> String {
-        let mut s = String::with_capacity(1024);
-        let pairs: [(&str, i64); 46] = [
+        let mut s = String::with_capacity(1152);
+        let pairs: [(&str, i64); 48] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
             ("CFG_SHELL_TEMP_INJECT", self.shell_temp_inject as i64),
@@ -604,10 +631,12 @@ impl Config {
             ("CFG_UFCS_ENABLE", self.ufcs_enable as i64),
             ("CFG_VOOC_ENABLE", self.vooc_enable as i64),
             ("CFG_PPS_ENABLE", self.pps_enable as i64),
+            ("CFG_SVOOC_CV_ENABLE", self.svooc_cv_enable as i64),
             ("CFG_FULL_HOOK_ENABLE", self.full_hook_enable as i64),
             ("CFG_LADDER_HOOK_ENABLE", self.ladder_hook_enable as i64),
             ("CFG_CAP_MAX", self.cap_max),
             ("CFG_PPS_CAP_MAX", self.pps_cap_max),
+            ("CFG_SVOOC_CAP_MAX", self.svooc_cap_max),
             ("CFG_SOC_CV_ONLY", self.soc_cv_only),
             ("CFG_VBAT_CV_ONLY", self.vbat_cv_only),
             ("CFG_SETPOINT", self.setpoint),
@@ -904,13 +933,14 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
 
     format!(
         "# cvchg 配置（{} / {} / profile={} / 标定 FV={}mV — Rust 统一多机型恒压充电控制器）\n\
-         # 说明：仅接管 UFCS(15) 与 PPS(8) 恒压/闭环温控调流；SVOOC(14) 激活时旁路交还原厂控制。\n\
+         # 说明：默认接管 UFCS(15) 与 PPS(8) 恒压/闭环温控调流；SVOOC(14) 默认旁路交还原厂，\n\
+         #       AP VOOCPHY 机型（非高通 ADSP）可按需启用下方实验开关 SVOOC_CV_ENABLE=1。\n\
          # 修改后通常 1~2s 热重载生效（通过 WebUI 保存自动同步）；\n\
          # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。\n\
          \n\
          # ---- 智能温控（闭环）：将充电中的电池温度稳定在 THERMAL_TARGET ----\n\
          # 按滑动窗口归一化温升速率计算预测温度，温和提前收放电流上限（不交出控制权）。\n\
-         # THERMAL_TARGET: 目标温度（0.1°C；450=45.0°C；范围 300..500）\n\
+         # THERMAL_TARGET: 目标温度（0.1°C；450=45.0°C；本机范围 300..{max_t}）\n\
          THERMAL_TARGET={thermal_target}\n\
          # DERATE_FLOOR_MA={derate_floor_ma}  # 温控允许的最低电流上限（mA；范围 300..2000）\n\
          \n\
@@ -918,6 +948,8 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          UFCS_ENABLE={ufcs_enable}\n\
          VOOC_ENABLE={vooc_enable}\n\
          PPS_ENABLE={pps_enable}\n\
+         # SVOOC(14) 加速开关（默认 0 旁路原厂；AP 机型=去阶梯+100mA恒压+49.5°C温区；ADSP 机型=VOOC_CURR闭环温控+49.5°C温区+壳温协同）\n\
+         # SVOOC_CV_ENABLE={svooc_cv_enable}\n\
          \n\
          # ---- 壳温注入（可选，默认关闭；仅写 shell_back/emul_temp，高温/拔线/退出自动写 0 还原）----\n\
          # 规避高目标温下壳温高出电芯 1~2°C 撞破原厂 WARM 门槛掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。\n\
@@ -937,6 +969,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径）。\n\
          CAP_MAX={cap_max}\n\
          PPS_CAP_MAX={pps_cap_max}\n\
+         # SVOOC_CAP_MAX={svooc_cap_max}  # AP VOOCPHY SVOOC 11V 总线 IBUS 上限（500..12700，与低 UFCS 机型的 CAP_MAX 解耦）\n\
          # MAX_REENGAGE={max_reengage}\n\
          \n\
          # ---- 恒压目标与过压保护（单芯 mV；本机拓扑 {series_str}，标定 FV={fv_def}mV，无钩子 PPS 安全钳位={pps_clamp}mV）----\n\
@@ -998,6 +1031,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         ufcs_enable = cfg.ufcs_enable,
         vooc_enable = cfg.vooc_enable,
         pps_enable = cfg.pps_enable,
+        svooc_cv_enable = cfg.svooc_cv_enable,
         shell_temp_inject = cfg.shell_temp_inject,
         shell_temp_inject_val = cfg.shell_temp_inject_val,
         bypass_force_buck = cfg.bypass_force_buck,
@@ -1007,6 +1041,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         engage_resume_temp = cfg.engage_resume_temp,
         cap_max = cfg.cap_max,
         pps_cap_max = cfg.pps_cap_max,
+        svooc_cap_max = cfg.svooc_cap_max,
         max_reengage = cfg.max_reengage,
         series_str = series_str,
         fv_def = policy.fv_default.0,
