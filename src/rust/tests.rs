@@ -5853,3 +5853,18 @@ fn test_stale_ko_hot_replace_plan_gates() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_kernel_param_watchdog_compares_committed_last_hw_ma() {
+    use crate::control::kernel_param_integrity_ok;
+
+    // Uncommitted / cleared actuator (<=0) never triggers false FORCE_REARM
+    assert!(kernel_param_integrity_ok(-1, Some("0")));
+    assert!(kernel_param_integrity_ok(0, None));
+    // Matches previously committed value even when new tick steps target up/down
+    assert!(kernel_param_integrity_ok(3500, Some("3500")));
+    // External overwrite / reset / missing sysfs param is caught
+    assert!(!kernel_param_integrity_ok(3500, Some("0")));
+    assert!(!kernel_param_integrity_ok(3500, Some("2500")));
+    assert!(!kernel_param_integrity_ok(3500, None));
+}

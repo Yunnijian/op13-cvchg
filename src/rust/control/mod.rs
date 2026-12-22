@@ -104,6 +104,18 @@ fn install_signal_handlers() {
     }
 }
 
+/// Check whether a `KernelParam` current actuator (e.g. `svooc_ibus_ma`) still holds
+/// the value previously committed (`last_hw_ma`). Comparing against `last_hw_ma` rather
+/// than the newly computed `bus_ma` avoids false `FORCE_REARM` logs whenever target steps
+/// change on a 5-second watchdog boundary before the new value is written.
+pub(crate) fn kernel_param_integrity_ok(last_hw_ma: i64, observed: Option<&str>) -> bool {
+    if last_hw_ma <= 0 {
+        return true;
+    }
+    let exp = last_hw_ma.to_string();
+    observed == Some(exp.as_str())
+}
+
 fn sleep_interruptible(ms: u64) {
     let mut rem = ms;
     while rem > 0 && !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -500,11 +512,10 @@ impl HwReconciler {
                 {
                     self.last_force_check_ms = now_t;
                     let curr_ok = match act {
-                        CurrentActuator::KernelParam(param) => {
-                            let exp = bus_ma.to_string();
-                            read_trimmed(&env.cvchg_param_dir.join(param)).as_deref()
-                                == Some(exp.as_str())
-                        }
+                        CurrentActuator::KernelParam(param) => kernel_param_integrity_ok(
+                            self.last_hw_ma,
+                            read_trimmed(&env.cvchg_param_dir.join(param)).as_deref(),
+                        ),
                         CurrentActuator::Votable(node) => vot_force_active_is_on(env, node),
                     };
                     if !curr_ok
