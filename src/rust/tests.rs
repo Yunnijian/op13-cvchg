@@ -11,16 +11,17 @@ use crate::control::{
     effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
     file_meta_sig, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_warm_stat, post_timer_reset_target, should_conservative_engage,
-    thermal_anti_windup_margin, timer_reset_floor, timer_reset_peak_drop_req, CandidateKind,
-    ChargePhase, Controller, CvStage, EffThresholds, FastProto, FullTermOutcome,
-    FullTermSample, FullTermTracker, GaugeTracker, KernelSafetyShadowTracker, PidState,
-    PpsEnvContext, PpsEnvInput, RegInput, StageACandidate, StageBVotes, SustainedPeakTracker,
-    ThermalInput, ThermalState, TickObs, TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C,
-    FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
-    HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C,
-    LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
-    PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, WIDE_R_MIN_DI_MA,
-    WIDE_R_MOHM_THRESH,
+    thermal_anti_windup_margin, timer_reset_floor, timer_reset_peak_drop_req,
+    timer_reset_poll_should_break, CandidateKind, ChargePhase, Controller, CvStage, EffThresholds,
+    FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
+    KernelSafetyShadowTracker, PidState, PpsEnvContext, PpsEnvInput, RegInput, StageACandidate,
+    StageBVotes, SustainedPeakTracker, ThermalInput, ThermalState, TickObs, TwoStageArbiter,
+    VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
+    HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
+    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
+    PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C,
+    SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C,
+    SUSTAINED_PEAK_WINDOW_MS, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
     check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -30,14 +31,15 @@ use crate::device::{
 use crate::netlink::uevent_is_power_supply;
 use crate::power::{cap_for_proto_with_imax, cap_from_power};
 use crate::service::{
-    cgroup_needs_detach, ko_guard_signature, should_skip_insmod, wait_child_interruptible,
+    cgroup_needs_detach, ko_guard_signature, plan_ko_load, should_skip_insmod,
+    wait_child_interruptible, KoLoadPlan,
 };
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
     get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
     parse_tz_offset_hhmm, plc_bypass_status, read_adapter_imax, read_battery_log,
     set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, BatteryLog, SysEnv,
-    SysEnvOverrides, CONTROL_VOT_NODES, PROTO_DISABLE_NODES, VOT_NODES,
+    SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 use crate::webui::{dispatch_webui, read_ht_active_fast, validate_csv_name};
@@ -1867,7 +1869,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         concat!(
             "CFG_THERMAL_TARGET=450\n",
             "CFG_DERATE_FLOOR_MA=910\n",
-            "CFG_SHELL_TEMP_INJECT=0\n",
+            "CFG_SHELL_TEMP_INJECT=1\n",
             "CFG_SHELL_TEMP_INJECT_VAL=360\n",
             "CFG_BYPASS_FORCE_BUCK=0\n",
             "CFG_ENGAGE_MAX_TEMP=495\n",
@@ -2955,14 +2957,30 @@ fn test_phase3_timer_reset_relative_thresholds_and_anti_glitch_peak() {
         BusMa(2500),
     ));
 
-    // 5. Anti-glitch sustained peak tracker rejects 1-tick spike
+    // 5. Time-window sustained peak tracker rejects 1-tick spikes and <20s bursts
     let mut pt = SustainedPeakTracker::default();
-    assert_eq!(pt.observe(BusMa(7000)), BusMa(0));
-    assert_eq!(pt.observe(BusMa(7100)), BusMa(7000));
-    assert_eq!(pt.observe(BusMa(12_000)), BusMa(7100)); // 1-tick glitch does NOT pollute peak!
-    assert_eq!(pt.observe(BusMa(7100)), BusMa(7100));
-    assert_eq!(pt.observe(BusMa(9100)), BusMa(7100));
-    assert_eq!(pt.observe(BusMa(9100)), BusMa(9100)); // sustained 2 ticks updates peak
+    assert_eq!(pt.observe(BusMa(7000), 0), BusMa(0));
+    assert_eq!(pt.observe(BusMa(12_000), 1000), BusMa(0)); // 1-tick glitch does NOT pollute peak!
+    for s in 2..=19u64 {
+        assert_eq!(pt.observe(BusMa(7100), s * 1000), BusMa(0));
+    }
+    assert_eq!(pt.observe(BusMa(7100), SUSTAINED_PEAK_WINDOW_MS), BusMa(7000));
+    assert_eq!(pt.observe(BusMa(7100), SUSTAINED_PEAK_WINDOW_MS + 1000), BusMa(7100));
+    // 15s burst at 10800mA followed by 8900mA plateau must NOT latch 10800mA!
+    let base_t = 30_000u64;
+    for s in 0..15u64 {
+        pt.observe(BusMa(10_800), base_t + s * 1000);
+    }
+    for s in 15..=40u64 {
+        pt.observe(BusMa(8900), base_t + s * 1000);
+    }
+    assert_eq!(pt.peak_ibus, BusMa(8900), "15s burst must not pollute sustained peak");
+    // Genuine 20s sustained plateau at 9100mA DOES update peak to 9100mA
+    let plat_t = 80_000u64;
+    for s in 0..=20u64 {
+        pt.observe(BusMa(9100), plat_t + s * 1000);
+    }
+    assert_eq!(pt.peak_ibus, BusMa(9100));
 
     // 6. Post-TIMER_RESET target re-clamp prevents tick-1 surge back to pre-pulse high current
     assert_eq!(
@@ -4398,8 +4416,9 @@ fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_platea
     // ---- Replay #3: OP13 100W 180s throttle plateau at 4510..4535mV (cvchg-run-1797763407) ----
     // Previously missed all 75s because `vbat < 4560 - 50 (4510)` missed `4510..4535mV` by 1mV.
     let mut pk = SustainedPeakTracker::default();
-    pk.observe(BusMa(9100));
-    pk.observe(BusMa(9100));
+    for s in 0..=20u64 {
+        pk.observe(BusMa(9100), s * 1000);
+    }
     assert_eq!(pk.peak_ibus, BusMa(9100));
     let mut tr_hits = 0u32;
     for &vbat in &[4510_i64, 4511, 4521, 4535] {
@@ -5634,6 +5653,192 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
     ctl.apply_tick_output(out_drop);
     assert_eq!(fs::read_to_string(env.vot_dir.join("VOOC_CURR/force_active")).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(env.vot_dir.join("COOL_DOWN/force_active")).unwrap().trim(), "0");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_shell_temp_default_gate_hysteresis_ufcs_and_svooc() {
+    // 1. Default config now enables SHELL_TEMP_INJECT=1 with batt_temp hysteresis gate
+    let (base, env) = make_temp_env("shell_gate_hysteresis");
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    fs::create_dir_all(env.vot_dir.join("VOOC_CURR")).unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_val"), "0\n").unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_active"), "0\n").unwrap();
+    fs::write(&env.conf_path, "THERMAL_TARGET=450\nSVOOC_CV_ENABLE=1\n").unwrap();
+
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    assert_eq!(ctl.engine.cfg.shell_temp_inject, 1);
+
+    let mk = |now_ms: u64, ct: i64, temp: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: ct,
+            wired_online: 1,
+            wired_vbus_mv: 9000,
+            ui_soc: 30,
+            vbat_mv: 4100,
+            ibat_ma: 6000,
+            batt_temp: temp,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // UFCS: cold 30.0°C -> real skin temp (no inject); 36.9°C -> still off
+    let o1 = ctl.engine.step_tick(&mk(1000, 15, 300));
+    assert_eq!(o1.hw.hooks.shell_inject_val, None);
+    let o2 = ctl.engine.step_tick(&mk(2000, 15, SHELL_GATE_ON_01C - 1));
+    assert_eq!(o2.hw.hooks.shell_inject_val, None);
+    // UFCS hits 37.0°C -> arms 36.0°C inject; stays armed inside hysteresis band (36.0°C)
+    let o3 = ctl.engine.step_tick(&mk(3000, 15, SHELL_GATE_ON_01C));
+    assert_eq!(o3.hw.hooks.shell_inject_val, Some(360));
+    let o4 = ctl.engine.step_tick(&mk(4000, 15, 360));
+    assert_eq!(o4.hw.hooks.shell_inject_val, Some(360));
+    // UFCS cools to <=35.0°C -> releases inject
+    let o5 = ctl.engine.step_tick(&mk(5000, 15, SHELL_GATE_OFF_01C));
+    assert_eq!(o5.hw.hooks.shell_inject_val, None);
+
+    // SVOOC (SVOOC_CV_ENABLE=1): 32.9°C -> off; 33.0°C -> on; 32.0°C -> stays on; 31.5°C -> off
+    let s1 = ctl.engine.step_tick(&mk(6000, 14, SHELL_GATE_SVOOC_ON_01C - 1));
+    assert_eq!(s1.hw.hooks.shell_inject_val, None);
+    let s2 = ctl.engine.step_tick(&mk(7000, 14, SHELL_GATE_SVOOC_ON_01C));
+    assert_eq!(s2.hw.hooks.shell_inject_val, Some(360));
+    let s3 = ctl.engine.step_tick(&mk(8000, 14, 320));
+    assert_eq!(s3.hw.hooks.shell_inject_val, Some(360));
+    let s4 = ctl.engine.step_tick(&mk(9000, 14, SHELL_GATE_SVOOC_OFF_01C));
+    assert_eq!(s4.hw.hooks.shell_inject_val, None);
+
+    // Explicit SHELL_TEMP_INJECT=0 disables injection even at 43.5°C
+    ctl.engine.cfg.shell_temp_inject = 0;
+    let off = ctl.engine.step_tick(&mk(10_000, 15, 435));
+    assert_eq!(off.hw.hooks.shell_inject_val, None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_timer_reset_poll_debounce_and_plk110_burst_rejection() {
+    // 1. Transient wired_online=0 while usb/online=1 (PLK110 TIMER_RESET #3 vbus=1mV) must NOT break
+    let mut hits = 0u32;
+    for _ in 0..6 {
+        assert!(!timer_reset_poll_should_break(Some(true), 0, &mut hits));
+    }
+    assert!(hits >= 6);
+    // Recovering wired_online=1 clears offline_hits
+    assert!(!timer_reset_poll_should_break(Some(true), 1, &mut hits));
+    assert_eq!(hits, 0);
+    // True unplug (usb_online=Some(false) && wired_online=0) breaks on 2nd consecutive poll
+    assert!(!timer_reset_poll_should_break(Some(false), 0, &mut hits));
+    assert!(timer_reset_poll_should_break(Some(false), 0, &mut hits));
+    // Missing usb_online node breaks conservatively on 3rd consecutive poll
+    hits = 0;
+    assert!(!timer_reset_poll_should_break(None, 0, &mut hits));
+    assert!(!timer_reset_poll_should_break(None, 0, &mut hits));
+    assert!(timer_reset_poll_should_break(None, 0, &mut hits));
+
+    // 2. PLK110 120W replay pattern: 15s burst at 10.75A followed by 8.85A plateau must NOT trigger throttle
+    let mut pt = SustainedPeakTracker::default();
+    for s in 0..15u64 {
+        pt.observe(BusMa(10_750), s * 1000);
+    }
+    for s in 15..=160u64 {
+        pt.observe(BusMa(8850), s * 1000);
+    }
+    assert_eq!(pt.peak_ibus, BusMa(8850));
+    assert!(!eval_timer_reset_throttle(
+        BusMa(10_900),
+        BusMa(10_900),
+        BusMa(10_900),
+        pt.peak_ibus,
+        BusMa(8850),
+    ));
+}
+
+#[test]
+fn test_stale_ko_hot_replace_plan_gates() {
+    let (base, env) = make_temp_env("stale_ko_hot_replace");
+    let osrel = "6.1.141-android14-11-o-g41d58e50fc53";
+    let ko_dir = env.mod_dir.join("bin/ko");
+    fs::create_dir_all(&ko_dir).unwrap();
+    let ko_path = ko_dir.join("6.1-android14-11-4k.ko");
+    fs::write(&ko_path, b"fake-ko-payload").unwrap();
+
+    // 1. Module not loaded -> FreshLoad
+    fs::write(&env.proc_modules, "oplus_chg_v2 100000 0 - Live 0x0\n").unwrap();
+    assert!(matches!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::FreshLoad(KoSelection::MatchedKmi { .. })
+    ));
+
+    // 2. Module loaded with matching ko_abi -> AlreadyCurrent
+    fs::write(&env.proc_modules, "cvchg 65536 0 - Live 0x0\n").unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("ko_abi"),
+        format!("{}\n", EXPECTED_KO_ABI),
+    )
+    .unwrap();
+    assert_eq!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::AlreadyCurrent(EXPECTED_KO_ABI)
+    );
+
+    // 3. Stale module (missing ko_abi, e.g. v2.2.0 / v2.4.0-beta.1) -> HotReplace
+    let _ = fs::remove_file(env.cvchg_param_dir.join("ko_abi"));
+    assert!(matches!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::HotReplace {
+            loaded_abi: None,
+            selection: KoSelection::MatchedKmi { .. }
+        }
+    ));
+
+    // 4. Stale module with older numeric ko_abi=1 -> HotReplace
+    fs::write(env.cvchg_param_dir.join("ko_abi"), "1\n").unwrap();
+    assert!(matches!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::HotReplace {
+            loaded_abi: Some(1),
+            selection: KoSelection::MatchedKmi { .. }
+        }
+    ));
+
+    // 5. Controller actively running -> KeepStale (never rmmod underneath live controller)
+    assert_eq!(
+        plan_ko_load(&env, osrel, true),
+        KoLoadPlan::KeepStale {
+            loaded_abi: Some(1),
+            reason: "controller_running",
+        }
+    );
+
+    // 6. Crash-loop guard blocks replacement candidate -> KeepStale
+    let sig = ko_guard_signature(&ko_path, osrel);
+    fs::write(env.ko_guard_file(), format!("{}\n", sig)).unwrap();
+    assert_eq!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::KeepStale {
+            loaded_abi: Some(1),
+            reason: "insmod_guard",
+        }
+    );
+    let _ = fs::remove_file(env.ko_guard_file());
+
+    // 7. No matching ko on disk -> KeepStale (never unload working old ko with nothing to load)
+    let _ = fs::remove_file(&ko_path);
+    assert_eq!(
+        plan_ko_load(&env, osrel, false),
+        KoLoadPlan::KeepStale {
+            loaded_abi: Some(1),
+            reason: "no_replacement_ko",
+        }
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

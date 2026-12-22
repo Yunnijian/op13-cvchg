@@ -2,6 +2,7 @@
 // Effective voltage/temp thresholds, warm_stat 15-col parser, KernelSafetyVote shadow parser,
 // relative Timer Reset / full-charge termination trackers & ladder_hook gating.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -655,28 +656,82 @@ pub const fn eval_timer_reset_throttle(
         && adapter_peak_ibus.0 - cur_ibus.0 >= peak_drop
 }
 
-/// Anti-glitch sustained peak tracker: updates `peak` with `min(prev_ibus, cur_ibus)`
-/// so a single-tick current spike can never pollute `adapter_peak_ibus`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Minimum continuous duration a bus current level must be sustained before updating
+/// `SustainedPeakTracker::peak_ibus` (20s). Rejects 7–15s startup/replug bursts (e.g. 120W
+/// adapters bursting 10.8A for ~7–15s before settling onto an 8.8–9.0A steady plateau)
+/// while accurately latching genuine 100W/120W sustained plateaus (~150–180s before throttle).
+pub const SUSTAINED_PEAK_WINDOW_MS: u64 = 20_000;
+
+/// Decide whether `TIMER_RESET` post-pulse renegotiation polling should break out as a true
+/// cable unplug when `wired_online == 0`.
+///
+/// During adapter hard resets, `battery_log` `wired_online` can momentarily dip to `0` (`vbus=1mV`)
+/// while `/sys/class/power_supply/usb/online` stays `1` before UFCS re-handshakes 1–2s later.
+/// Breaking immediately on a single `wired_online == 0` prematurely clears `VOOC_DISABLE=1` and
+/// drops to `renego=0`. Require `usb_online == Some(false)` for 2 consecutive polls (or 3 polls
+/// when `usb_online` is unavailable) before treating it as a real unplug.
+pub fn timer_reset_poll_should_break(
+    usb_onl: Option<bool>,
+    wired_onl: i64,
+    offline_hits: &mut u32,
+) -> bool {
+    if wired_onl != 0 {
+        *offline_hits = 0;
+        return false;
+    }
+    *offline_hits = offline_hits.saturating_add(1);
+    match usb_onl {
+        Some(false) => *offline_hits >= 2,
+        Some(true) => false,
+        None => *offline_hits >= 3,
+    }
+}
+
+/// Time-window sustained peak tracker: updates `peak_ibus` only with the minimum bus current
+/// continuously held across at least `SUSTAINED_PEAK_WINDOW_MS` (20s), rejecting both single-tick
+/// glitches and 7–15s post-plug/post-reset bursts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SustainedPeakTracker {
-    pub prev_ibus: Option<BusMa>,
+    pub window: VecDeque<(u64, BusMa)>,
     pub peak_ibus: BusMa,
 }
 
 impl SustainedPeakTracker {
     pub fn reset(&mut self) {
-        self.prev_ibus = None;
+        self.window.clear();
         self.peak_ibus = BusMa(0);
     }
 
-    pub fn observe(&mut self, cur_ibus: BusMa) -> BusMa {
-        if let Some(prev) = self.prev_ibus {
-            let sustained = BusMa(prev.0.min(cur_ibus.0));
-            if sustained.0 > self.peak_ibus.0 {
-                self.peak_ibus = sustained;
+    pub fn observe(&mut self, cur_ibus: BusMa, now_ms: u64) -> BusMa {
+        if let Some(&(last_ts, _)) = self.window.back() {
+            if now_ms < last_ts {
+                self.window.clear();
             }
         }
-        self.prev_ibus = Some(cur_ibus);
+        self.window.push_back((now_ms, cur_ibus));
+        while self.window.len() > 1 {
+            let next_ts = self.window[1].0;
+            if now_ms.saturating_sub(next_ts) >= SUSTAINED_PEAK_WINDOW_MS {
+                self.window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(oldest_ts, _)) = self.window.front() {
+            if self.window.len() >= 2
+                && now_ms.saturating_sub(oldest_ts) >= SUSTAINED_PEAK_WINDOW_MS
+            {
+                let sustained_min = self
+                    .window
+                    .iter()
+                    .map(|&(_, ma)| ma.0)
+                    .min()
+                    .unwrap_or(0);
+                if sustained_min > self.peak_ibus.0 {
+                    self.peak_ibus = BusMa(sustained_min);
+                }
+            }
+        }
         self.peak_ibus
     }
 }

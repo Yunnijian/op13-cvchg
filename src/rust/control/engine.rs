@@ -356,11 +356,21 @@ pub enum ChargePhase {
     AdspVoocAssist(Box<AdspAssistSession>),
 }
 
+/// Hysteresis battery-temperature gate for `shell_back/emul_temp` injection (0.1°C).
+/// UFCS/PPS: arms at >=37.0°C and releases at <=35.0°C (preserves real skin temp during cold charging).
+/// SVOOC (`SVOOC_CV_ENABLE=1`): arms at >=33.0°C (above kernel 32.1°C `oplus_comm_check_shell_temp`
+/// cutoff, ahead of OEM 38.0°C SVOOC shell derate) and releases at <=31.5°C.
+pub const SHELL_GATE_ON_01C: i64 = 370;
+pub const SHELL_GATE_OFF_01C: i64 = 350;
+pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
+pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
+
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
 pub struct SessionMemory {
     pub thermal: ThermalState,
     pub tfg_guard: TfgGuardState,
+    pub shell_gate_active: bool,
     pub dropped_to_5v: bool,
     pub drop_count: i64,
     pub last_drop_ms: u64,
@@ -659,7 +669,7 @@ impl ControlEngine {
 
     /// Derive the complete declarative desired hardware state directly from `self.phase`.
     pub fn desired_hw(
-        &self,
+        &mut self,
         warm_stat: Option<&WarmStat>,
         svooc_stat: Option<&SvoocStat>,
         cvchg_loaded: bool,
@@ -765,6 +775,28 @@ impl ControlEngine {
             && !ladder_dead
             && need_ladder_hook(self.eff.setpoint_mv(), &self.policy, self.batt.charge_type);
 
+        let shell_eligible = (warm_allow || svooc_warm_allow || adsp_shell_allow)
+            && self.cfg.shell_temp_inject == 1
+            && self.caps.has_shell_back_tz;
+        let shell_inject_val = if !shell_eligible {
+            self.session.shell_gate_active = false;
+            None
+        } else {
+            let (on_t, off_t) = if svooc_warm_allow || adsp_shell_allow {
+                (SHELL_GATE_SVOOC_ON_01C, SHELL_GATE_SVOOC_OFF_01C)
+            } else {
+                (SHELL_GATE_ON_01C, SHELL_GATE_OFF_01C)
+            };
+            if self.batt.batt_temp >= on_t {
+                self.session.shell_gate_active = true;
+            } else if self.batt.batt_temp <= off_t {
+                self.session.shell_gate_active = false;
+            }
+            self.session
+                .shell_gate_active
+                .then_some(self.cfg.shell_temp_inject_val)
+        };
+
         DesiredHw {
             control,
             chg_disable: fs,
@@ -780,10 +812,7 @@ impl ControlEngine {
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
                 svooc_warm: svooc_warm_allow,
-                shell_inject_val: ((warm_allow || svooc_warm_allow || adsp_shell_allow)
-                    && self.cfg.shell_temp_inject == 1
-                    && self.caps.has_shell_back_tz)
-                    .then_some(self.cfg.shell_temp_inject_val),
+                shell_inject_val,
             },
         }
     }
@@ -1909,7 +1938,7 @@ impl ControlEngine {
                 a.zero_ibat_hits = 0;
             }
             if a.proto == FastProto::Ufcs && !self.batt.discharging && v_high {
-                a.peak_tracker.observe(ibat_ibus);
+                a.peak_tracker.observe(ibat_ibus, now);
             }
             let mut tr = None;
             let tr_ok = self.cfg.timer_reset_enable == 1

@@ -159,7 +159,7 @@
     ["PPS_ENABLE",         "ppsSwitch",         1],
     ["SVOOC_CV_ENABLE",    "svoocCvSwitch",     0],
     ["TIMER_RESET_ENABLE", "timerResetSwitch",  1],
-    ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 0],
+    ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 1],
     ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
     ["LADDER_HOOK_ENABLE", "ladderSwitch",      1],
     ["FULL_HOOK_ENABLE",   "fullHookSwitch",    1]
@@ -1459,7 +1459,7 @@
     d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "0" ? "0" : "1";
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "0" ? "0" : "1";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
-    d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
+    d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "0" ? "0" : "1";
     d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
     if (d.CFG_CELL_SERIES !== "1" && d.CFG_CELL_SERIES !== "2") d.CFG_CELL_SERIES = "0";
 

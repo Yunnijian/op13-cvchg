@@ -75,6 +75,22 @@ static int int_str(char *buf, int v)
 
 static void puc_restore_all(void);
 
+/* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
+ * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
+#define CVCHG_KO_ABI 2
+
+static int ko_abi_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, CVCHG_KO_ABI);
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops ko_abi_ops = { .get = ko_abi_get };
+module_param_cb(ko_abi, &ko_abi_ops, NULL, 0444);
+MODULE_PARM_DESC(ko_abi, "read: monotonic kernel hook ABI version for stale-ko hot-reload");
+
 /* ============================================================================
  * 满充投票屏蔽（full_hook）—— 把第三方 PPS / UFCS 的"满充退出"推迟到 4560mV
  *
@@ -2960,6 +2976,39 @@ static inline bool addr_in_range(unsigned long a, unsigned long s, unsigned long
 	return s != 0 && a >= s && a < e;
 }
 
+/* 校验调用点是否为真从 CP 故障 3.0A 钳流路径（53/53 镜像 265/265 故障点实证）：
+ * oplus_voocphy_ibus_check_event_handle 含一处常规周期调用（不写 current_max）与一处故障调用；
+ * 仅当 bl 前 8 条指令内确有写回 chip->current_max (str w*, [x*, #g_sv_off_max]) 时才判定为故障调用点。 */
+static bool svooc_is_cp_fault_lr(unsigned long lr)
+{
+	unsigned long fn_s = 0;
+	int k;
+
+	if (addr_in_range(lr, g_sv_intr_s, g_sv_intr_e))
+		fn_s = g_sv_intr_s;
+	else if (addr_in_range(lr, g_sv_ibus_s, g_sv_ibus_e))
+		fn_s = g_sv_ibus_s;
+	else if (addr_in_range(lr, g_sv_ceh_s, g_sv_ceh_e))
+		fn_s = g_sv_ceh_s;
+	else
+		return false;
+
+	if (g_sv_off_max <= 0 || (lr & 3) || lr < fn_s + 8 || !kaddr_valid(lr - 4))
+		return false;
+
+	for (k = 2; k <= 9 && lr >= fn_s + (unsigned long)k * 4; k++) {
+		unsigned long insn_a = lr - (unsigned long)k * 4;
+		u32 w;
+
+		if (!kaddr_valid(insn_a))
+			break;
+		w = cv_rd32(insn_a);
+		if (a64_is_str_w(w) && (int)(a64_imm12(w) * 4) == g_sv_off_max)
+			return true;
+	}
+	return false;
+}
+
 static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long chip = (unsigned long)regs->regs[0];
@@ -2997,11 +3046,12 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 			g_sv_stock_ap = cur_ap;
 	}
 
-	/* 从电荷泵异常 / IBUS 故障 3.0A 钳流保护：命中故障调用源时单会话锁存上限 */
+	/* 从电荷泵异常 / IBUS 故障 3.0A 钳流保护：
+	 * 必须同时满足 cur_max != g_sv_written_max（防模块自身 <=3000mA 起步电流自锁死）
+	 * 且调用点指令窗确证写回 chip->current_max（排除 ibus_check_event_handle 常规周期调用）。 */
 	if (cur_max > 0 && cur_max <= 30 &&
-	    (addr_in_range(lr, g_sv_intr_s, g_sv_intr_e) ||
-	     addr_in_range(lr, g_sv_ibus_s, g_sv_ibus_e) ||
-	     addr_in_range(lr, g_sv_ceh_s,  g_sv_ceh_e))) {
+	    cur_max != g_sv_written_max &&
+	    svooc_is_cp_fault_lr(lr)) {
 		if (g_sv_cp_fault_cap == 0 || cur_max < g_sv_cp_fault_cap)
 			g_sv_cp_fault_cap = cur_max;
 	}
@@ -3093,17 +3143,14 @@ static int svooc_reset_pre(struct kprobe *kp, struct pt_regs *regs)
 	unsigned long flags;
 
 	svooc_lock(&flags);
+	svooc_restore_state_locked();
 	g_sv_chip = 0;
 	g_sv_stock_max = 0;
 	g_sv_stock_ap = 0;
-	g_sv_written_max = 0;
 	g_sv_cp_fault_cap = 0;
 	g_sv_stock_pcc_en = 0;
-	g_sv_pcc_bypassed = false;
 	g_sv_stock_ap_period = 0;
-	g_sv_ap_fast_active = false;
 	svooc_unlock(flags);
-	atomic_set(&svooc_req_lvl, 0);
 	return 0;
 }
 

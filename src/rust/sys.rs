@@ -14,7 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device::{PlatformCaps, ProtoDisableMode};
 
-pub const MODULE_VERSION: &str = "v2.4.0-beta.2";
+pub const MODULE_VERSION: &str = "v2.4.0-beta.3";
+/// Monotonic kernel module ABI version; must match `CVCHG_KO_ABI` in `src/cvchg.c`.
+/// Bumped whenever hooks/params change so soft-reboot/in-place upgrades hot-replace stale `cvchg.ko`.
+pub const EXPECTED_KO_ABI: i64 = 2;
 pub const UFCS_CAP_MAX: i64 = 13700;
 /// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
 pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;
@@ -1204,6 +1207,10 @@ pub fn cvchg_loaded(env: &SysEnv) -> bool {
     read_full(&env.proc_modules)
         .map(|s| s.lines().any(|l| l.starts_with("cvchg ")))
         .unwrap_or(false)
+}
+
+pub fn loaded_ko_abi(env: &SysEnv) -> Option<i64> {
+    read_trimmed(&env.cvchg_param_dir.join("ko_abi")).and_then(|s| parse_i64_strict(&s))
 }
 
 pub fn cv_set(env: &SysEnv, param: &str, want: &str) -> bool {

@@ -44,7 +44,8 @@ pub use engine::{
 #[cfg(test)]
 pub use engine::{
     compute_failsafe_derate_cap, post_timer_reset_target, ChargePhase, CvStage,
-    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS,
+    ADSP_VOOC_RATCHET_SOC, FAILSAFE_MAX_TRIPS, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C,
+    SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C,
 };
 #[cfg(test)]
 pub use pid::{
@@ -63,6 +64,7 @@ pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, Therm
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
     read_effective_temp_bounds, read_kernel_safety, read_svooc_stat, read_tfg_stat, read_warm_stat,
+    timer_reset_poll_should_break,
 };
 #[cfg(test)]
 pub use thresholds::{
@@ -71,7 +73,7 @@ pub use thresholds::{
     ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_tfg_stat,
     should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req, EffThresholds,
     FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
-    SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV,
+    SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
 };
 
 use proto::FastProto as ActiveProto;
@@ -890,15 +892,27 @@ impl Controller {
         }
 
         let (mut poll, mut renego_ok, mut latest_batt) = (0u32, self.env.dry_run, None);
+        let mut offline_hits = 0u32;
         if !self.env.dry_run {
             while poll < 12 && !STOP_REQUESTED.load(Ordering::Relaxed) {
                 sleep_interruptible(1000);
                 poll += 1;
+                let usb_onl = match read_trimmed(&self.env.usb_online_file).as_deref() {
+                    Some("1") => Some(true),
+                    Some("0") => Some(false),
+                    _ => None,
+                };
                 if let Some(b) = self.fetch_valid_batt() {
                     let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
                     latest_batt = Some(b);
-                    if onl == 0 || ct == 14 {
+                    if ct == 14 {
                         break;
+                    }
+                    if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                        break;
+                    }
+                    if onl == 0 {
+                        continue;
                     }
                     if ActiveProto::from_chgtype(ct)
                         .is_some_and(|p| self.engine.caps.supports_proto(ct) && vbus > p.high_v_mv())
@@ -906,6 +920,8 @@ impl Controller {
                         renego_ok = true;
                         break;
                     }
+                } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
+                    break;
                 }
             }
         }

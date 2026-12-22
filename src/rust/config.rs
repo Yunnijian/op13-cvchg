@@ -96,7 +96,7 @@ impl Config {
         Self {
             thermal_target: 450,
             derate_floor_ma: 910,
-            shell_temp_inject: 0,
+            shell_temp_inject: 1,
             shell_temp_inject_val: 360,
             bypass_force_buck: 0,
             engage_max_temp: engage_max,
@@ -303,7 +303,7 @@ impl Config {
             self.derate_floor_ma = 910;
         }
         if self.shell_temp_inject > 1 {
-            self.shell_temp_inject = 0;
+            self.shell_temp_inject = 1;
         }
         if !(350..=450).contains(&self.shell_temp_inject_val) {
             self.shell_temp_inject_val = 360;
@@ -951,8 +951,9 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # SVOOC(14) 加速开关（默认 0 旁路原厂；AP 机型=去阶梯+100mA恒压+49.5°C温区；ADSP 机型=VOOC_CURR闭环温控+49.5°C温区+壳温协同）\n\
          # SVOOC_CV_ENABLE={svooc_cv_enable}\n\
          \n\
-         # ---- 壳温注入（可选，默认关闭；仅写 shell_back/emul_temp，高温/拔线/退出自动写 0 还原）----\n\
-         # 规避高目标温下壳温高出电芯 1~2°C 撞破原厂 WARM 门槛掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。\n\
+         # ---- 壳温注入（默认开启 + 温控门控；仅写 shell_back/emul_temp，高温/拔线/退出自动写 0 还原）----\n\
+         # UFCS/PPS 电芯 >=37.0°C 自动介入（<=35.0°C 释放），SVOOC >=33.0°C 介入（<=31.5°C 释放），\n\
+         # 规避高功率升温期壳温正偏撞破系统温区掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。\n\
          # SHELL_TEMP_INJECT={shell_temp_inject}\n\
          # SHELL_TEMP_INJECT_VAL={shell_temp_inject_val}  # 注入壳温（0.1°C；360=36.0°C；范围 350..450）\n\
          \n\

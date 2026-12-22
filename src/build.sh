@@ -245,7 +245,7 @@ PY
 }
 
 verify_version_consistency() {
-    local cargo_ver sys_ver prop_ver
+    local cargo_ver sys_ver prop_ver c_abi rust_abi
     cargo_ver="$(awk -F'"' '/^version[[:space:]]*=/{print "v"$2; exit}' "$REPO_ROOT/Cargo.toml" 2>/dev/null | tr -d '\r[:space:]')"
     sys_ver="$(awk -F'"' '/pub const MODULE_VERSION/{print $2; exit}' "$REPO_ROOT/src/rust/sys.rs" 2>/dev/null | tr -d '\r[:space:]')"
     prop_ver="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
@@ -257,7 +257,13 @@ verify_version_consistency() {
         echo "错误: 版本号不一致! Cargo.toml=$cargo_ver  src/rust/sys.rs=$sys_ver  module.prop=$prop_ver" >&2
         exit 1
     fi
-    echo "-- 版本一致性校验 OK: $prop_ver (Cargo.toml == sys.rs == module.prop) --"
+    c_abi="$(awk '/^#define[[:space:]]+CVCHG_KO_ABI[[:space:]]+/{print $3; exit}' "$REPO_ROOT/src/cvchg.c" 2>/dev/null | tr -d '\r[:space:]')"
+    rust_abi="$(awk '/pub const EXPECTED_KO_ABI/{gsub(/;/, "", $NF); print $NF; exit}' "$REPO_ROOT/src/rust/sys.rs" 2>/dev/null | tr -d '\r[:space:]')"
+    if [ -z "$c_abi" ] || [ -z "$rust_abi" ] || [ "$c_abi" != "$rust_abi" ]; then
+        echo "错误: 内核 ABI 版本不一致! src/cvchg.c CVCHG_KO_ABI=$c_abi  src/rust/sys.rs EXPECTED_KO_ABI=$rust_abi" >&2
+        exit 1
+    fi
+    echo "-- 版本一致性校验 OK: $prop_ver (Cargo.toml == sys.rs == module.prop, KO_ABI=$c_abi) --"
 }
 
 verify_rust_bin() {

@@ -17,9 +17,10 @@ use crate::netlink::wait_for_charger;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded,
     find_cmd, find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
-    ht_hold_set, kill_module_procs, other_service_running, pid_alive, read_battery_log,
-    read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal, shell_temp_inject_clear,
-    sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
+    ht_hold_set, kill_module_procs, loaded_ko_abi, other_service_running, pid_alive,
+    read_battery_log, read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal,
+    shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
+    EXPECTED_KO_ABI,
 };
 
 const KEEP_LOG: usize = 2;
@@ -173,6 +174,195 @@ pub fn should_skip_insmod(guard_file: &Path, sig: &str) -> bool {
     read_trimmed(guard_file)
         .map(|prev| !prev.is_empty() && prev == sig)
         .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KoLoadPlan {
+    AlreadyCurrent(i64),
+    HotReplace {
+        loaded_abi: Option<i64>,
+        selection: KoSelection,
+    },
+    FreshLoad(KoSelection),
+    KeepStale {
+        loaded_abi: Option<i64>,
+        reason: &'static str,
+    },
+}
+
+/// Decide whether to keep, hot-replace (`rmmod` + `insmod`), or fresh-load `cvchg.ko`.
+/// Hot-replace only runs when an older/ABI-mismatched `.ko` is resident (e.g. after soft reboot),
+/// no controller is actively running, a matching `.ko` exists on disk, and the crash-loop guard
+/// has not blocked that candidate.
+pub(crate) fn plan_ko_load(env: &SysEnv, osrel: &str, ctl_running: bool) -> KoLoadPlan {
+    let sel = select_ko_for_kernel(&env.mod_dir, osrel);
+    if !cvchg_loaded(env) {
+        return KoLoadPlan::FreshLoad(sel);
+    }
+    let loaded = loaded_ko_abi(env);
+    if loaded == Some(EXPECTED_KO_ABI) {
+        return KoLoadPlan::AlreadyCurrent(EXPECTED_KO_ABI);
+    }
+    if ctl_running {
+        return KoLoadPlan::KeepStale {
+            loaded_abi: loaded,
+            reason: "controller_running",
+        };
+    }
+    let ko_path = match &sel {
+        KoSelection::MatchedKmi { path, .. } | KoSelection::LegacyFallback { path } => path,
+        KoSelection::MajorMismatch { .. } | KoSelection::NoneAvailable { .. } => {
+            return KoLoadPlan::KeepStale {
+                loaded_abi: loaded,
+                reason: "no_replacement_ko",
+            };
+        }
+    };
+    let ko_sig = ko_guard_signature(ko_path, osrel);
+    if should_skip_insmod(&env.ko_guard_file(), &ko_sig) {
+        return KoLoadPlan::KeepStale {
+            loaded_abi: loaded,
+            reason: "insmod_guard",
+        };
+    }
+    KoLoadPlan::HotReplace {
+        loaded_abi: loaded,
+        selection: sel,
+    }
+}
+
+fn try_rmmod_cvchg(env: &SysEnv, log_path: &Path) -> bool {
+    let rmmod_cmd = find_cmd("rmmod");
+    for attempt in 0..2 {
+        let out = Command::new(&rmmod_cmd).arg("cvchg").output();
+        match out {
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !err.trim().is_empty() {
+                    append_log(log_path, &format!("rmmod stderr: {}", err.trim()));
+                }
+            }
+            Err(e) => {
+                append_log(log_path, &format!("rmmod exec error: {}", e));
+            }
+        }
+        if !cvchg_loaded(env) {
+            return true;
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+    !cvchg_loaded(env)
+}
+
+fn insmod_selected_ko(env: &SysEnv, log_path: &Path, osrel: &str, sel: KoSelection) {
+    let ko_guard = env.ko_guard_file();
+    match sel {
+        KoSelection::MatchedKmi { path, kmi } => {
+            let ko_sig = ko_guard_signature(&path, osrel);
+            if should_skip_insmod(&ko_guard, &ko_sig) {
+                append_log(
+                    log_path,
+                    &format!(
+                        "skipping insmod {} (kmi={}): previous boot did not return from insmod ({}); running in userspace-only mode",
+                        path.display(),
+                        kmi,
+                        ko_sig
+                    ),
+                );
+            } else {
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&ko_guard)
+                {
+                    let _ = writeln!(f, "{}", ko_sig);
+                    let _ = f.sync_all();
+                }
+                let rc = Command::new(find_cmd("insmod"))
+                    .arg(&path)
+                    .output()
+                    .map(|o| {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        if !err.trim().is_empty() {
+                            append_log(log_path, &format!("insmod stderr: {}", err.trim()));
+                        }
+                        o.status.code().unwrap_or(-1)
+                    })
+                    .unwrap_or(-1);
+                let _ = fs::remove_file(&ko_guard);
+                append_log(
+                    log_path,
+                    &format!("insmod {} (kmi={}) rc={}", path.display(), kmi, rc),
+                );
+            }
+        }
+        KoSelection::LegacyFallback { path } => {
+            let ko_sig = ko_guard_signature(&path, osrel);
+            if should_skip_insmod(&ko_guard, &ko_sig) {
+                append_log(
+                    log_path,
+                    &format!(
+                        "skipping insmod cvchg.ko: previous boot did not return from insmod ({}); running in userspace-only mode (delete {} or update module/kernel to retry)",
+                        ko_sig,
+                        ko_guard.display()
+                    ),
+                );
+            } else {
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&ko_guard)
+                {
+                    let _ = writeln!(f, "{}", ko_sig);
+                    let _ = f.sync_all();
+                }
+                let rc = Command::new(find_cmd("insmod"))
+                    .arg(&path)
+                    .output()
+                    .map(|o| {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        if !err.trim().is_empty() {
+                            append_log(log_path, &format!("insmod stderr: {}", err.trim()));
+                        }
+                        o.status.code().unwrap_or(-1)
+                    })
+                    .unwrap_or(-1);
+                let _ = fs::remove_file(&ko_guard);
+                append_log(log_path, &format!("insmod cvchg.ko rc={}", rc));
+            }
+        }
+        KoSelection::MajorMismatch {
+            path,
+            ko_ver,
+            kernel_ver,
+        } => {
+            let _ = fs::remove_file(&ko_guard);
+            append_log(
+                log_path,
+                &format!(
+                    "skipping {} due to kernel major.minor mismatch (ko={} vs kernel={}); running in userspace-only mode",
+                    path.display(),
+                    ko_ver,
+                    kernel_ver
+                ),
+            );
+        }
+        KoSelection::NoneAvailable { kmi } => {
+            let _ = fs::remove_file(&ko_guard);
+            append_log(
+                log_path,
+                &format!(
+                    "no matching cvchg ko for kmi={} (osrel={}); userspace-only mode active",
+                    kmi.as_deref().unwrap_or("unknown"),
+                    osrel
+                ),
+            );
+        }
+    }
 }
 
 fn service_clear_hooks(env: &SysEnv) {
@@ -552,121 +742,55 @@ pub fn run_service(mut env: SysEnv) -> i32 {
         );
     }
 
-    // Load kernel helper module with multi-KMI routing + one-shot crash-loop guard:
+    // Load kernel helper module with multi-KMI routing, stale-ABI hot-replace & crash-loop guard:
     // 1. Prefer `bin/ko/<kmi>.ko` matching running kernel's GKI KMI;
     // 2. Fallback to legacy `bin/cvchg.ko` only if major.minor matches;
-    // 3. If a previous boot panicked inside insmod for this exact (size:mtime:osrelease),
+    // 3. If an older `cvchg.ko` (missing `ko_abi` or mismatched ABI) survived soft-reboot,
+    //    safely clear hooks, `rmmod cvchg`, and `insmod` the new `.ko`;
+    // 4. If a previous boot panicked inside insmod for this exact (size:mtime:osrelease),
     //    skip insmod and degrade safely to userspace-only mode.
+    let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
     let ko_guard = env.ko_guard_file();
-    if cvchg_loaded(&env) {
-        let _ = fs::remove_file(&ko_guard);
-        append_log(&log_path, "cvchg.ko already loaded");
-    } else {
-        let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
-        match select_ko_for_kernel(&env.mod_dir, &osrel) {
-            KoSelection::MatchedKmi { path, kmi } => {
-                let ko_sig = ko_guard_signature(&path, &osrel);
-                if should_skip_insmod(&ko_guard, &ko_sig) {
-                    append_log(
-                        &log_path,
-                        &format!(
-                            "skipping insmod {} (kmi={}): previous boot did not return from insmod ({}); running in userspace-only mode",
-                            path.display(),
-                            kmi,
-                            ko_sig
-                        ),
-                    );
-                } else {
-                    if let Ok(mut f) = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&ko_guard)
-                    {
-                        let _ = writeln!(f, "{}", ko_sig);
-                        let _ = f.sync_all();
-                    }
-                    let rc = Command::new(find_cmd("insmod"))
-                        .arg(&path)
-                        .output()
-                        .map(|o| {
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            if !err.trim().is_empty() {
-                                append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
-                            }
-                            o.status.code().unwrap_or(-1)
-                        })
-                        .unwrap_or(-1);
-                    let _ = fs::remove_file(&ko_guard);
-                    append_log(
-                        &log_path,
-                        &format!("insmod {} (kmi={}) rc={}", path.display(), kmi, rc),
-                    );
-                }
-            }
-            KoSelection::LegacyFallback { path } => {
-                let ko_sig = ko_guard_signature(&path, &osrel);
-                if should_skip_insmod(&ko_guard, &ko_sig) {
-                    append_log(
-                        &log_path,
-                        &format!(
-                            "skipping insmod cvchg.ko: previous boot did not return from insmod ({}); running in userspace-only mode (delete {} or update module/kernel to retry)",
-                            ko_sig,
-                            ko_guard.display()
-                        ),
-                    );
-                } else {
-                    if let Ok(mut f) = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&ko_guard)
-                    {
-                        let _ = writeln!(f, "{}", ko_sig);
-                        let _ = f.sync_all();
-                    }
-                    let rc = Command::new(find_cmd("insmod"))
-                        .arg(&path)
-                        .output()
-                        .map(|o| {
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            if !err.trim().is_empty() {
-                                append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
-                            }
-                            o.status.code().unwrap_or(-1)
-                        })
-                        .unwrap_or(-1);
-                    let _ = fs::remove_file(&ko_guard);
-                    append_log(&log_path, &format!("insmod cvchg.ko rc={}", rc));
-                }
-            }
-            KoSelection::MajorMismatch {
-                path,
-                ko_ver,
-                kernel_ver,
-            } => {
-                let _ = fs::remove_file(&ko_guard);
+    match plan_ko_load(&env, &osrel, controller_running(&env)) {
+        KoLoadPlan::AlreadyCurrent(abi) => {
+            let _ = fs::remove_file(&ko_guard);
+            append_log(&log_path, &format!("cvchg.ko already loaded (abi={})", abi));
+        }
+        KoLoadPlan::KeepStale { loaded_abi, reason } => {
+            append_log(
+                &log_path,
+                &format!(
+                    "stale cvchg.ko kept (loaded_abi={:?} want={} reason={})",
+                    loaded_abi, EXPECTED_KO_ABI, reason
+                ),
+            );
+        }
+        KoLoadPlan::HotReplace {
+            loaded_abi,
+            selection,
+        } => {
+            service_clear_hooks(&env);
+            if try_rmmod_cvchg(&env, &log_path) {
                 append_log(
                     &log_path,
                     &format!(
-                        "skipping {} due to kernel major.minor mismatch (ko={} vs kernel={}); running in userspace-only mode",
-                        path.display(),
-                        ko_ver,
-                        kernel_ver
+                        "stale cvchg.ko unloaded (loaded_abi={:?} -> want={}); hot-loading replacement",
+                        loaded_abi, EXPECTED_KO_ABI
                     ),
                 );
-            }
-            KoSelection::NoneAvailable { kmi } => {
-                let _ = fs::remove_file(&ko_guard);
+                insmod_selected_ko(&env, &log_path, &osrel, selection);
+            } else {
                 append_log(
                     &log_path,
                     &format!(
-                        "no matching cvchg ko for kmi={} (osrel={}); userspace-only mode active",
-                        kmi.as_deref().unwrap_or("unknown"),
-                        osrel
+                        "stale cvchg.ko rmmod failed (loaded_abi={:?} want={}); keeping existing ko (full reboot recommended)",
+                        loaded_abi, EXPECTED_KO_ABI
                     ),
                 );
             }
+        }
+        KoLoadPlan::FreshLoad(selection) => {
+            insmod_selected_ko(&env, &log_path, &osrel, selection);
         }
     }
 
