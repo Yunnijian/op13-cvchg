@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device::{PlatformCaps, ProtoDisableMode};
 
-pub const MODULE_VERSION: &str = "v2.4.0-beta.1";
+pub const MODULE_VERSION: &str = "v2.4.0-beta.2";
 pub const UFCS_CAP_MAX: i64 = 13700;
 /// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
 pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;

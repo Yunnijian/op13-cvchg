@@ -480,7 +480,11 @@ impl ControlEngine {
     }
 
     pub fn target_ma(&self) -> i64 {
-        self.active().map(|a| a.target.0).unwrap_or(0)
+        match &self.phase {
+            ChargePhase::Active(a) => a.target.0,
+            ChargePhase::AdspVoocAssist(adsp) => adsp.vooc_curr_ma.0,
+            _ => 0,
+        }
     }
 
     pub fn phase_name(&self) -> &'static str {
@@ -718,8 +722,11 @@ impl ControlEngine {
         };
 
         let active_proto = self.active().map(|a| a.proto);
-        let adsp_assist_on = matches!(self.phase, ChargePhase::AdspVoocAssist(_));
         let cur_proto = FastProto::from_chgtype(self.batt.charge_type);
+        let adsp_svooc_ready = self.cfg.vooc_enable == 1
+            && self.cfg.svooc_cv_enable == 1
+            && self.caps.supports_adsp_vooc_assist();
+        let svooc_or_preneg = !matches!(cur_proto, Some(FastProto::Ufcs | FastProto::Pps));
         let temp_ok_for_hooks =
             self.batt.batt_temp >= LOW_TEMP_HOLD_01C && self.batt.batt_temp < tb.full_hook_max.0;
         let allow_ufcs_pps = matches!(active_proto, Some(FastProto::Ufcs | FastProto::Pps))
@@ -739,13 +746,14 @@ impl ControlEngine {
         let svooc_warm_allow = self.batt.wired_online == 1
             && !matches!(self.phase, ChargePhase::Hold(_))
             && !svooc_hard_stopped
-            && cur_proto == Some(FastProto::Svooc)
+            && svooc_or_preneg
             && (self.proto_eligible(FastProto::Svooc, cvchg_loaded, svooc_stat)
-                || (adsp_assist_on && cvchg_loaded))
+                || (adsp_svooc_ready && cvchg_loaded))
             && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
             && self.batt.batt_temp < tb.engage_max.0
             && self.batt.batt_temp < tb.full_hook_max.0;
-        let adsp_shell_allow = adsp_assist_on
+        let adsp_shell_allow = adsp_svooc_ready
+            && svooc_or_preneg
             && self.batt.wired_online == 1
             && !matches!(self.phase, ChargePhase::Hold(_))
             && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
@@ -2279,6 +2287,7 @@ impl ControlEngine {
             adsp.vooc_curr_ma = BusMa(vooc_ma);
             adsp.ceiling = thermal_ceil;
         }
+        self.csv(&mut ev, &format!("adsp_assist ceil={}", thermal_ceil.0));
         self.finish_tick(obs, ev, 1000, false)
     }
 

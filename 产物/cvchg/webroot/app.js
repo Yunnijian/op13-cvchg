@@ -1206,17 +1206,17 @@
     var effVoocOn = state.dirty && $("voocSwitch") ? isSwitchOn("voocSwitch") : voocOn;
     var svCanUse = canUseSvoocAccel(d);
     if ($("svoocCvSwitch")) $("svoocCvSwitch").disabled = !svCanUse || !effVoocOn;
-    setText("svoocCvTitle", apVphyCap ? "SVOOC 去阶梯加速" : (adspAssistCap ? "SVOOC 温控加速 (ADSP)" : "SVOOC 充电加速"));
+    setText("svoocCvTitle", apVphyCap ? "SVOOC 去阶梯加速 (AP 架构)" : (adspAssistCap ? "SVOOC 温控协同 (高通 ADSP)" : "SVOOC 充电加速"));
     setText(
       "svoocCvDesc",
       apVphyCap
         ? (!voocOn
             ? "需先保持上方 SVOOC 协议开启后才可启用实验恒压加速"
-            : "AP 机型：100mA 细步进恒压去阶梯 + 49.5°C 双层温区与温控接管")
+            : "当前为 AP VOOCPHY 架构：支持 100mA 细步进恒压去阶梯 + 49.5°C 双层温区与温控接管")
         : (adspAssistCap
             ? (!voocOn
-                ? "需先保持上方 SVOOC 协议开启后才可启用 ADSP 温控加速"
-                : "ADSP 机型：VOOC_CURR 闭环温控 + 49.5°C 温区协同（保留原厂电芯阶梯；建议配合开启壳温注入解除 38°C+ 壳温降档）")
+                ? "需先保持上方 SVOOC 协议开启后才可启用 ADSP 温控协同"
+                : "当前为高通 ADSP 架构（硬件不支持去阶梯，保留原厂电芯阶梯）：仅提供 VOOC_CURR 闭环温控 + 49.5°C 温区；建议配合开启壳温注入解除 38°C+ 壳温降档")
             : "当前设备不支持 SVOOC 加速（已自动旁路原厂）")
     );
     if ($("svoocCvPill")) {
@@ -1398,13 +1398,16 @@
       var adspCap = d.CAPS_ADSP_VOOC_ASSIST === "1";
       if (!apCap) {
         if (adspCap && d.CFG_SVOOC_CV_ENABLE === "1") {
+          var adspSub = (svsDiag.valid && svsDiag.warmAct
+            ? ("49.5°C温区已生效(" + (svsDiag.warmOrig / 10).toFixed(1) + "→" + (svsDiag.warmTgt / 10).toFixed(1) + "°C)")
+            : (d.SVOOC_WARM_HOOK === "1" ? "49.5°C温区已开启" : "VOOC_CURR+壳温协同")) + " · 保留原厂阶梯";
           renderKvTwoLine(
             $("svoocHookState"),
             d.CTL_PHASE === "adsp_assist" ? "ADSP 温控中" : "ADSP 温控 (待命)",
-            (d.SVOOC_WARM_HOOK === "1" ? "49.5°C温区生效" : "VOOC_CURR+壳温协同") + " · 保留原厂阶梯"
+            adspSub
           );
         } else {
-          renderKvTwoLine($("svoocHookState"), "ADSP 旁路", "可按需开启 ADSP 温控加速");
+          renderKvTwoLine($("svoocHookState"), "高通 ADSP (未启用)", "仅支持温控+49.5°C温区 · 不可去阶梯");
         }
       } else if (!ctx.hookLoaded) {
         renderKvTwoLine($("svoocHookState"), "未加载", "");

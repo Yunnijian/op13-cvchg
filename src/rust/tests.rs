@@ -5534,12 +5534,35 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
         ..TickObs::default()
     };
 
-    // At 45.0°C on SVOOC(14) (above old 43.8°C cap, below unified 49.5°C): active AdspVoocAssist + svooc_warm + shell_inject!
+    // Cold plug-in at 45.5°C while still at 5V (both pre-negotiation DCP type=4 and SVOOC 5V type=14)
+    // MUST proactively arm svooc_warm_hook + shell_back BEFORE v_high_ok so OEM 44°C WARM never blocks handshake.
+    let mut cold_dcp = mk_obs(500, 50, 455, 0, None);
+    cold_dcp.batt.as_mut().unwrap().charge_type = 4;
+    cold_dcp.batt.as_mut().unwrap().wired_vbus_mv = 5150;
+    let out_cold_dcp = ctl.engine.step_tick(&cold_dcp);
+    assert!(!ctl.engine.is_adsp_assist());
+    assert!(out_cold_dcp.hw.hooks.svooc_warm, "45.5°C 5V pre-negotiation must pre-arm svooc_warm_hook");
+    assert_eq!(out_cold_dcp.hw.hooks.shell_inject_val, Some(360));
+
+    let mut cold_sv5v = mk_obs(750, 50, 455, 0, None);
+    cold_sv5v.batt.as_mut().unwrap().wired_vbus_mv = 5170;
+    let out_cold_sv5v = ctl.engine.step_tick(&cold_sv5v);
+    assert!(!ctl.engine.is_adsp_assist());
+    assert!(out_cold_sv5v.hw.hooks.svooc_warm, "45.5°C SVOOC 5V must pre-arm svooc_warm_hook");
+    assert_eq!(out_cold_sv5v.hw.hooks.shell_inject_val, Some(360));
+
+    // At 45.0°C on SVOOC(14) (above old 43.8°C cap, below unified 49.5°C): active AdspVoocAssist + svooc_warm + shell_inject + CSV row!
     let out1 = ctl.engine.step_tick(&mk_obs(1000, 50, 450, 6000, None));
     assert!(ctl.engine.is_adsp_assist());
     assert!(out1.hw.hooks.svooc_warm, "ADSP assist must arm svooc_warm_hook (49.5°C)");
     assert!(!out1.hw.hooks.svooc_full && !out1.hw.hooks.full && !out1.hw.hooks.ladder);
     assert_eq!(out1.hw.hooks.shell_inject_val, Some(360));
+    let csv_row = out1.events.iter().find_map(|e| match e {
+        crate::control::TickEvent::Csv(r) => Some(r),
+        _ => None,
+    }).expect("AdspVoocAssist must emit CSV curve point each tick");
+    assert_eq!(csv_row.chgtype, 14);
+    assert!(csv_row.target_ma >= 8000 && csv_row.note.starts_with("adsp_assist"));
     match out1.hw.control {
         ControlOut::AdspAssist { vooc_curr_ma } => assert!(vooc_curr_ma >= 8000),
         other => panic!("expected AdspAssist, got {:?}", other),
