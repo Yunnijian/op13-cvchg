@@ -1971,6 +1971,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "PDO_STAT=1 456 24 0 10880 1 0 0 0\n",
         "SVOOC_STAT=\n",
         "TFG_STAT=\n",
+        "UFCS_RAW_STAT=\n",
         "PUC_PATCHED=2\n",
         "PUC_SKIPPED=0\n",
         "VBAT_MV=4420\n",
@@ -5216,9 +5217,9 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
     );
 
     // 3. SVOOC cap decoupled from low-UFCS cap_max (Find X8: 44W UFCS=4000mA, 80W SVOOC=7300mA)
-    let pc = cap_for_proto_full(14, 80_000, 80_000, 4000, 5000, 7300, 0).unwrap();
+    let pc = cap_for_proto_full(14, 80_000, 80_000, 4000, 5000, 7300, 0, 0).unwrap();
     assert_eq!(pc.cap_ma, 7300);
-    let pc_hi = cap_for_proto_full(14, 150_000, 150_000, 9100, 5000, 12700, 0).unwrap();
+    let pc_hi = cap_for_proto_full(14, 150_000, 150_000, 9100, 5000, 12700, 0, 0).unwrap();
     assert_eq!(pc_hi.cap_ma, 12700);
 
     // 4. DT big-endian oplus,voocphy_support detection (1=ADSP false, 2/3=AP true) + cleanup
@@ -5867,4 +5868,138 @@ fn test_kernel_param_watchdog_compares_committed_last_hw_ma() {
     assert!(!kernel_param_integrity_ok(3500, Some("0")));
     assert!(!kernel_param_integrity_ok(3500, Some("2500")));
     assert!(!kernel_param_integrity_ok(3500, None));
+}
+
+#[test]
+fn test_ufcs_raw_stat_and_150w_safe_unlock() {
+    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, UfcsRawStat};
+    use crate::control::{parse_ufcs_raw_stat, ControlOut, TickEvent};
+    use crate::power::cap_for_proto_full;
+
+    // 1. Parser & 11V tier guardrails
+    let st = parse_ufcs_raw_stat("1 11000 3000 13600 13600 4").unwrap();
+    assert_eq!(
+        st,
+        UfcsRawStat {
+            ok: true,
+            vbus_mv: 11000,
+            pdo_imax_ma: 3000,
+            pie_imax_ma: 13600,
+            raw_imax_ma: 13600,
+            seq: 4,
+        }
+    );
+    assert_eq!(st.valid_11v_raw_imax(), 13600);
+    // Hook not ready, seq==0, 20V tier, or 5V tier must NEVER unlock
+    assert_eq!(parse_ufcs_raw_stat("0 11000 3000 13600 13600 4").unwrap().valid_11v_raw_imax(), 0);
+    assert_eq!(parse_ufcs_raw_stat("1 11000 3000 13600 13600 0").unwrap().valid_11v_raw_imax(), 0);
+    assert_eq!(parse_ufcs_raw_stat("1 20000 3000 13600 13600 4").unwrap().valid_11v_raw_imax(), 0);
+    assert_eq!(parse_ufcs_raw_stat("1 5000 3000 13600 13600 4").unwrap().valid_11v_raw_imax(), 0);
+    assert!(parse_ufcs_raw_stat("1 11000 3000 short").is_none());
+    assert!(parse_ufcs_raw_stat("1 40000 3000 13600 13600 1").is_none());
+    assert!(parse_ufcs_raw_stat("1 11000 3000 13600 13600 -1").is_none());
+
+    // 2. cap_for_proto_full safety matrix for OP13 (100W DTBO -> adp=cpa=100_000, adapter_imax=9100)
+    // Default CAP_MAX=9100 + 150W head -> stays 9100 (explicit user opt-in required)
+    let def_op13 = cap_for_proto_full(15, 100_000, 100_000, 9100, 5000, 9100, 9100, 13600).unwrap();
+    assert_eq!(def_op13.cap_ma, 9100);
+    // Upgraded legacy CAP_MAX=13700 + stock 100W head (raw_imax=9100) -> stays 9100 (no over-request)
+    let legacy_100w = cap_for_proto_full(15, 100_000, 100_000, 13700, 5000, 9100, 9100, 9100).unwrap();
+    assert_eq!(legacy_100w.cap_ma, 9100);
+    // Opt-in CAP_MAX=13700 + verified 150W head (raw_imax=13600) -> unlocks to 13600
+    let unlock_150w = cap_for_proto_full(15, 100_000, 100_000, 13700, 5000, 9100, 9100, 13600).unwrap();
+    assert_eq!(unlock_150w.cap_ma, 13600);
+    // User intermediate CAP_MAX=12000 + 150W head -> respects user CAP_MAX=12000
+    let mid_cap = cap_for_proto_full(15, 100_000, 100_000, 12000, 5000, 9100, 9100, 13600).unwrap();
+    assert_eq!(mid_cap.cap_ma, 12000);
+    // Raw > UFCS_CAP_MAX (14000) -> hard-capped at 13700
+    let hard_cap = cap_for_proto_full(15, 100_000, 100_000, 13700, 5000, 9100, 9100, 14000).unwrap();
+    assert_eq!(hard_cap.cap_ma, 13700);
+    // Low-UFCS device (<100W power_mw) NEVER unlocks even if raw_imax > 9100
+    let low_ufcs = cap_for_proto_full(15, 33_000, 33_000, 13700, 5000, 7300, 3000, 13600).unwrap();
+    assert_eq!(low_ufcs.cap_ma, 3000);
+    // 100W adapter with lower adapter_imax (8000) & raw_imax=9100 stays clamped at 8000
+    let imax_8k = cap_for_proto_full(15, 100_000, 100_000, 13700, 5000, 9100, 8000, 9100).unwrap();
+    assert_eq!(imax_8k.cap_ma, 8000);
+
+    // 3. End-to-end WebUI status + ControlEngine + CABLE_MAX_VOTER safety integration
+    let (base, env) = make_temp_env("ufcs_raw_150w");
+    fs::write(&env.conf_path, "CAP_MAX=13700\n").unwrap();
+    fs::write(&env.adp_file, "100000\n").unwrap();
+    fs::write(&env.cpa_file, "100000\n").unwrap();
+    fs::write(
+        env.vot_dir.join("UFCS_CURR/status"),
+        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\nUFCS_CURR: effective=9100\n",
+    )
+    .unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("ufcs_raw_stat"),
+        "1 11000 3000 13600 13600 5\n",
+    )
+    .unwrap();
+
+    let (rc, st_txt) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st_txt.contains("UFCS_RAW_STAT=1 11000 3000 13600 13600 5\n"), "{}", st_txt);
+    assert!(st_txt.contains("DYN_CAP=13600\n"), "{}", st_txt);
+
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mut saw_raw_log = false;
+    let mut max_bus = 0i64;
+    for step in 0..30u64 {
+        let obs = TickObs {
+            now_ms: 1000 + step * 1000,
+            usb_online: Some(true),
+            adapter_power: 100_000,
+            cpa_power: 100_000,
+            adapter_imax: 9100,
+            ufcs_raw_stat: Some(st),
+            cvchg_loaded: true,
+            kernel_safety: KernelSafetyParseResult {
+                vote: Some(KernelSafetyVote {
+                    voter: "CABLE_MAX_VOTER".to_string(),
+                    limit: BusMa(10_000),
+                    hard_stop: false,
+                }),
+                malformed_lines: 0,
+                node_missing: false,
+            },
+            batt: Some(BatteryLog {
+                charge_type: 15,
+                wired_online: 1,
+                wired_vbus_mv: 10_800,
+                ui_soc: 25,
+                vbat_mv: 4050,
+                ibat_ma: 9000,
+                batt_temp: 330,
+                ..Default::default()
+            }),
+            ..TickObs::default()
+        };
+        let out = ctl.engine.step_tick(&obs);
+        for e in &out.events {
+            if let TickEvent::Log(m) = e {
+                if m.contains("raw_imax=13600 mA -> 13600 mA") {
+                    saw_raw_log = true;
+                }
+            }
+        }
+        if let ControlOut::Active { bus_ma, .. } = out.hw.control {
+            max_bus = max_bus.max(bus_ma);
+            assert!(
+                bus_ma <= 10_000,
+                "CABLE_MAX_VOTER=10000 must constrain unlocked 13600mA cap, got {}",
+                bus_ma
+            );
+        }
+    }
+    assert!(saw_raw_log, "engine should log raw_imax unlock");
+    assert!(
+        max_bus > 9100 && max_bus <= 10_000,
+        "150W head with 10A cable should exceed 9100mA yet stay <= 10000mA, got {}",
+        max_bus
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

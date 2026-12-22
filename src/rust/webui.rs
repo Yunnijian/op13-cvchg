@@ -236,6 +236,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let pdo_stat = read_trimmed(&env.cvchg_param_dir.join("pdo_stat")).unwrap_or_default();
     let svooc_stat = read_trimmed(&env.cvchg_param_dir.join("svooc_stat")).unwrap_or_default();
     let tfg_stat = read_trimmed(&env.cvchg_param_dir.join("tfg_stat")).unwrap_or_default();
+    let ufcs_raw_stat = read_trimmed(&env.cvchg_param_dir.join("ufcs_raw_stat")).unwrap_or_default();
 
     let mut puc_patched: u64 = 0;
     let mut puc_skipped: u64 = 0;
@@ -604,6 +605,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("PDO_STAT={}\n", pdo_stat));
     out.push_str(&format!("SVOOC_STAT={}\n", svooc_stat));
     out.push_str(&format!("TFG_STAT={}\n", tfg_stat));
+    out.push_str(&format!("UFCS_RAW_STAT={}\n", ufcs_raw_stat));
     out.push_str(&format!("PUC_PATCHED={}\n", puc_patched));
     out.push_str(&format!("PUC_SKIPPED={}\n", puc_skipped));
     out.push_str(&format!("VBAT_MV={}\n", vbat_mv));

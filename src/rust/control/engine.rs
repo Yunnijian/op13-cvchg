@@ -14,7 +14,7 @@ use crate::control::thresholds::{
     compute_eff_thresholds_full, effective_temp_bounds_with_svooc, eval_timer_reset_throttle,
     need_ladder_hook, should_conservative_engage, EffThresholds, FullTermOutcome, FullTermSample,
     FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, SustainedPeakTracker,
-    SvoocStat, TempBounds, TfgStat, WarmStat,
+    SvoocStat, TempBounds, TfgStat, UfcsRawStat, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::cap_for_proto_full;
@@ -122,6 +122,7 @@ pub struct TickObs {
     pub adapter_power: i64,
     pub cpa_power: i64,
     pub adapter_imax: i64,
+    pub ufcs_raw_stat: Option<UfcsRawStat>,
     pub warm_stat: Option<WarmStat>,
     pub svooc_stat: Option<SvoocStat>,
     pub tfg_stat: Option<TfgStat>,
@@ -142,6 +143,7 @@ impl Default for TickObs {
             adapter_power: 0,
             cpa_power: 0,
             adapter_imax: 0,
+            ufcs_raw_stat: None,
             warm_stat: None,
             svooc_stat: None,
             tfg_stat: None,
@@ -927,7 +929,14 @@ impl ControlEngine {
     }
 
     fn update_cap(&mut self, ev: &mut Vec<TickEvent>, obs: &TickObs) {
-        let aimax = if self.batt.charge_type == 15 { obs.adapter_imax } else { 0 };
+        let (aimax, raw_imax) = if self.batt.charge_type == 15 {
+            (
+                obs.adapter_imax,
+                obs.ufcs_raw_stat.map_or(0, |st| st.valid_11v_raw_imax()),
+            )
+        } else {
+            (0, 0)
+        };
         match cap_for_proto_full(
             self.batt.charge_type,
             obs.adapter_power,
@@ -936,17 +945,28 @@ impl ControlEngine {
             self.cfg.pps_cap_max,
             self.cfg.svooc_cap_max,
             aimax,
+            raw_imax,
         ) {
             Some(pc) => {
                 self.cap_current = pc.cap_ma;
                 if self.cap_current != self.cap_logged {
-                    Self::log(
-                        ev,
-                        format!(
-                            "CAP proto={} power={} mW -> {} mA (cap_max={} pps_cap={} svooc_cap={})",
-                            self.batt.charge_type, pc.power_mw, self.cap_current, self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max
-                        ),
-                    );
+                    if raw_imax > 9100 && self.batt.charge_type == 15 && self.cap_current > 9100 {
+                        Self::log(
+                            ev,
+                            format!(
+                                "CAP proto={} power={} mW raw_imax={} mA -> {} mA (cap_max={} pps_cap={} svooc_cap={})",
+                                self.batt.charge_type, pc.power_mw, raw_imax, self.cap_current, self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max
+                            ),
+                        );
+                    } else {
+                        Self::log(
+                            ev,
+                            format!(
+                                "CAP proto={} power={} mW -> {} mA (cap_max={} pps_cap={} svooc_cap={})",
+                                self.batt.charge_type, pc.power_mw, self.cap_current, self.cfg.cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max
+                            ),
+                        );
+                    }
                     self.cap_logged = self.cap_current;
                 }
                 self.cap_valid = true;

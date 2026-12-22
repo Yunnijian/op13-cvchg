@@ -63,7 +63,8 @@ pub use proto::{
 pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
-    read_effective_temp_bounds, read_kernel_safety, read_svooc_stat, read_tfg_stat, read_warm_stat,
+    read_effective_temp_bounds, read_kernel_safety, read_svooc_stat, read_tfg_stat,
+    read_ufcs_raw_stat, read_warm_stat,
     timer_reset_poll_should_break,
 };
 #[cfg(test)]
@@ -71,6 +72,7 @@ pub use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
     effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
     ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_tfg_stat,
+    parse_ufcs_raw_stat,
     should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req, EffThresholds,
     FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
     SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
@@ -776,11 +778,12 @@ impl Controller {
         };
         let batt = self.fetch_valid_batt();
         let now = now_ms();
-        let (adp, cpa, aimax, ks) = batt.as_ref().map_or((0, 0, 0, Default::default()), |b| {
+        let (adp, cpa, aimax, ufcs_raw_stat, ks) = batt.as_ref().map_or((0, 0, 0, None, Default::default()), |b| {
             (
                 read_num_val(&self.env.adp_file),
                 read_num_val(&self.env.cpa_file),
                 if b.charge_type == 15 { read_adapter_imax(&self.env) } else { 0 },
+                if b.charge_type == 15 { read_ufcs_raw_stat(&self.env) } else { None },
                 if ActiveProto::from_chgtype(b.charge_type).is_some() {
                     read_kernel_safety(&self.env, b.charge_type)
                 } else {
@@ -809,6 +812,7 @@ impl Controller {
             adapter_power: adp,
             cpa_power: cpa,
             adapter_imax: aimax,
+            ufcs_raw_stat,
             warm_stat: read_warm_stat(&self.env),
             svooc_stat: read_svooc_stat(&self.env),
             tfg_stat: read_tfg_stat(&self.env),

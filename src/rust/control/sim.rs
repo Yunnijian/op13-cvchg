@@ -961,6 +961,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             adapter_power: adp_mw,
             cpa_power: cpa_mw,
             adapter_imax: 0,
+            ufcs_raw_stat: None,
             warm_stat: sc.warm_stat,
             svooc_stat: sc.svooc_stat,
             tfg_stat,

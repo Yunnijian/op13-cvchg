@@ -1371,7 +1371,15 @@ pub fn run_recon(env: &SysEnv) -> String {
         "selected_ko={:?}\n",
         select_ko_for_kernel(&env.mod_dir, &osrel)
     ));
-    for p in &["puc_stat", "full_stat", "warm_stat", "pdo_stat", "svooc_stat"] {
+    for p in &[
+        "puc_stat",
+        "full_stat",
+        "warm_stat",
+        "pdo_stat",
+        "svooc_stat",
+        "tfg_stat",
+        "ufcs_raw_stat",
+    ] {
         let v = read_trimmed(&env.cvchg_param_dir.join(p)).unwrap_or_else(|| "NA".into());
         out.push_str(&format!("{}={}\n", p, v));
     }

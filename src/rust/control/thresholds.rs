@@ -376,6 +376,68 @@ pub fn read_tfg_stat(env: &SysEnv) -> Option<TfgStat> {
     parse_tfg_stat(&raw)
 }
 
+/// Read-only raw UFCS adapter PDO/PIE capability snapshot reported by `cvchg.ko`.
+/// Format: `ok vbus_mv pdo_imax pie_imax raw_imax seq`.
+/// Captures the adapter's real current limit before Oplus CPA clamps `ADAPTER_IMAX_VOTER`
+/// to the phone's stock DTBO power tier (e.g. 150W adapter clamped to 9100 mA on OP13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UfcsRawStat {
+    pub ok: bool,
+    pub vbus_mv: i64,
+    pub pdo_imax_ma: i64,
+    pub pie_imax_ma: i64,
+    pub raw_imax_ma: i64,
+    pub seq: u32,
+}
+
+impl UfcsRawStat {
+    /// Returns the adapter's verified 11V-bus raw current ceiling (`mA`) only when the
+    /// read-only hook is healthy, has sampled at least once, and the negotiated UFCS bus
+    /// voltage is in the 11V tier (`9000..=12500 mV`).
+    pub fn valid_11v_raw_imax(&self) -> i64 {
+        if self.ok
+            && self.seq > 0
+            && (9000..=12500).contains(&self.vbus_mv)
+            && (500..=20000).contains(&self.raw_imax_ma)
+        {
+            self.raw_imax_ma
+        } else {
+            0
+        }
+    }
+}
+
+pub fn parse_ufcs_raw_stat(raw: &str) -> Option<UfcsRawStat> {
+    let mut it = raw.split_whitespace();
+    let ok = parse_i64_strict(it.next()?)? != 0;
+    let vbus_mv = parse_i64_strict(it.next()?)?;
+    let pdo_imax_ma = parse_i64_strict(it.next()?)?;
+    let pie_imax_ma = parse_i64_strict(it.next()?)?;
+    let raw_imax_ma = parse_i64_strict(it.next()?)?;
+    let seq = parse_i64_strict(it.next()?)?;
+    if !(0..=35000).contains(&vbus_mv)
+        || !(0..=20000).contains(&pdo_imax_ma)
+        || !(0..=20000).contains(&pie_imax_ma)
+        || !(0..=20000).contains(&raw_imax_ma)
+        || seq < 0
+    {
+        return None;
+    }
+    Some(UfcsRawStat {
+        ok,
+        vbus_mv,
+        pdo_imax_ma,
+        pie_imax_ma,
+        raw_imax_ma,
+        seq: seq as u32,
+    })
+}
+
+pub fn read_ufcs_raw_stat(env: &SysEnv) -> Option<UfcsRawStat> {
+    let raw = read_trimmed(&env.cvchg_param_dir.join("ufcs_raw_stat"))?;
+    parse_ufcs_raw_stat(&raw)
+}
+
 /// Unified high-temperature handover & hook ceiling bounds (single source of truth across
 /// `control/`, `service.rs`, and `webui.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

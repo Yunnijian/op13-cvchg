@@ -2,6 +2,7 @@
 // Power-to-current cap calculation for UFCS(15), PPS(8), and AP-VOOCPHY SVOOC(14).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
+use crate::control::thresholds::read_ufcs_raw_stat;
 use crate::sys::{read_adapter_imax, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,12 +75,15 @@ pub fn proto_max_cap_full(
 
 /// Compute effective 11V-bus current cap for the active protocol (UFCS/PPS/SVOOC).
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
-/// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters)
+/// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters),
+/// safely unlocks >9100 mA on 100W-DTBO devices (e.g. OP13 + 150W adapter) ONLY when
+/// `power_mw >= 100_000`, read-only `ufcs_raw_imax > 9100`, and user raised `CAP_MAX`,
 /// and hard-caps at UFCS_CAP_MAX (13700 mA).
 /// Guardrail for PPS(8): uses `pps_cap_max` (decoupled from low-UFCS `cap_max`),
 /// hard-caps at 5000 mA (falling back to `cap_max.min(5000)` only when `pps_cap_max <= 0`).
 /// Guardrail for SVOOC(14): uses `svooc_cap_max` (decoupled from low-UFCS `cap_max`),
 /// hard-caps at SVOOC_CAP_MAX_LIMIT (12700 mA), and quantizes to 100 mA wire steps.
+#[allow(clippy::too_many_arguments)]
 pub fn cap_for_proto_full(
     chgtype: i64,
     adp_mw: i64,
@@ -88,6 +92,7 @@ pub fn cap_for_proto_full(
     pps_cap_max: i64,
     svooc_cap_max: i64,
     adapter_imax: i64,
+    ufcs_raw_imax: i64,
 ) -> Option<ProtoCap> {
     let max_cap_ma = proto_max_cap_full(chgtype, cap_max, pps_cap_max, svooc_cap_max);
     if adp_mw <= 0 || cpa_mw <= 0 {
@@ -102,6 +107,13 @@ pub fn cap_for_proto_full(
         if power_mw <= 100_000 {
             if adapter_imax > 0 && cap > adapter_imax {
                 cap = adapter_imax;
+            }
+            if power_mw >= 100_000
+                && ufcs_raw_imax > 9100
+                && ufcs_raw_imax > cap
+                && max_cap_ma > cap
+            {
+                cap = ufcs_raw_imax.min(max_cap_ma);
             }
         } else if adapter_imax > 9100 && cap > adapter_imax {
             cap = adapter_imax;
@@ -137,7 +149,16 @@ pub fn cap_for_proto_with_imax(
     pps_cap_max: i64,
     adapter_imax: i64,
 ) -> Option<ProtoCap> {
-    cap_for_proto_full(chgtype, adp_mw, cpa_mw, cap_max, pps_cap_max, 0, adapter_imax)
+    cap_for_proto_full(
+        chgtype,
+        adp_mw,
+        cpa_mw,
+        cap_max,
+        pps_cap_max,
+        0,
+        adapter_imax,
+        0,
+    )
 }
 
 pub fn cap_for_proto(
@@ -149,10 +170,13 @@ pub fn cap_for_proto(
     pps_cap_max: i64,
     svooc_cap_max: i64,
 ) -> Option<ProtoCap> {
-    let aimax = if chgtype == 15 {
-        read_adapter_imax(env)
+    let (aimax, raw_imax) = if chgtype == 15 {
+        (
+            read_adapter_imax(env),
+            read_ufcs_raw_stat(env).map_or(0, |st| st.valid_11v_raw_imax()),
+        )
     } else {
-        0
+        (0, 0)
     };
     cap_for_proto_full(
         chgtype,
@@ -162,5 +186,6 @@ pub fn cap_for_proto(
         pps_cap_max,
         svooc_cap_max,
         aimax,
+        raw_imax,
     )
 }

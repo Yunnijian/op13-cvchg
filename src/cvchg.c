@@ -77,7 +77,7 @@ static void puc_restore_all(void);
 
 /* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
  * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
-#define CVCHG_KO_ABI 2
+#define CVCHG_KO_ABI 3
 
 static int ko_abi_get(char *buf, const struct kernel_param *kp)
 {
@@ -3502,6 +3502,317 @@ static void __init tfg_init_hook(void)
 	}
 }
 
+/* ============================================================================
+ * 钩子 G：UFCS 适配器原始 PDO / PIE 电流能力只读采集（oplus_ufcs_pdo_set）
+ *
+ * 严格纯只读（绝不改写任何内核寄存器或结构体字段，零新增 GKI 符号）：
+ * 一加 13 等 100W 机型在 oplus_ufcs_switch_run_flow 中会把真 150W 充电头的
+ * adapter_power / cpa_power / ADAPTER_IMAX_VOTER 全部按手机 100W 规格截断为 9100 mA，
+ * 但原始协商表 chip->pdo.data[7] 与 chip->pie.data[7] 仍完整保留在结构体中。
+ * 本钩子在加载期静态反解 ufcs_vbus / pdo / pie 偏移，运行期在 oplus_ufcs_pdo_set 入口
+ * 只读采样真实同档电压最大电流导出至 ufcs_raw_stat（ok vbus_mv pdo_imax pie_imax raw_imax seq），
+ * 并在 oplus_ufcs_force_exit 清零缓存防止跨头串台。
+ * ============================================================================ */
+
+static bool     ufcs_raw_kp_ok;
+static bool     ufcs_raw_exit_kp_ok;
+static int      g_ur_off_vbus;
+static int      g_ur_off_pdo;
+static int      g_ur_off_pie;
+static atomic_t g_ur_vbus_mv  = ATOMIC_INIT(0);
+static atomic_t g_ur_pdo_imax = ATOMIC_INIT(0);
+static atomic_t g_ur_pie_imax = ATOMIC_INIT(0);
+static atomic_t g_ur_raw_imax = ATOMIC_INIT(0);
+static atomic_t g_ur_seq      = ATOMIC_INIT(0);
+
+static inline bool a64_is_movz_w(u32 w)   { return (w & 0xFFE00000u) == 0x52800000u; }
+static inline u32  a64_movz_imm16(u32 w)  { return (w >> 5) & 0xFFFFu; }
+static inline bool a64_is_add_xi(u32 w)   { return (w & 0xFF800000u) == 0x91000000u; }
+static inline bool a64_is_add_xr(u32 w)   { return (w & 0xFFE0FC00u) == 0x8B000000u; }
+static inline bool a64_is_cmp_wr(u32 w)   { return (w & 0xFFE0FC1Fu) == 0x6B00001Fu; }
+
+static bool __init ufcs_raw_verify_pdo_set(unsigned long fn)
+{
+	int n = warm_fn_insns(fn, 160);
+	int i;
+
+	if (n < 8)
+		return false;
+	for (i = 0; i < n; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		/* OPLUS_IC_FUNC_UFCS_PDO_SET = 0x385 (901) */
+		if (a64_is_movz_w(w) && a64_rd(w) == 1u && a64_movz_imm16(w) == 0x385u)
+			return true;
+	}
+	return false;
+}
+
+static int __init ufcs_raw_scan_vbus(unsigned long fn)
+{
+	int n = warm_fn_insns(fn, 256);
+	int i, k;
+
+	if (n < 16)
+		return 0;
+	for (i = 0; i + 1 < n; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w1, rc, rn, rm;
+		int vreg = -1;
+
+		/* 11000 mV = 0x2af8 */
+		if (!a64_is_movz_w(w) || a64_movz_imm16(w) != 0x2AF8u)
+			continue;
+		rc = a64_rd(w);
+		w1 = cv_rd32(fn + (unsigned long)(i + 1) * 4);
+		if (!a64_is_cmp_wr(w1))
+			continue;
+		rn = a64_rn(w1);
+		rm = a64_rm(w1);
+		if (rm == rc)
+			vreg = (int)rn;
+		else if (rn == rc)
+			vreg = (int)rm;
+		if (vreg < 0 || vreg >= 31)
+			continue;
+
+		for (k = i - 1; k >= 0 && k >= i - 25; k--) {
+			u32 wk = cv_rd32(fn + (unsigned long)k * 4);
+
+			if (a64_is_ldr_w(wk) && (int)a64_rd(wk) == vreg) {
+				int off = (int)(a64_imm12(wk) * 4);
+
+				if (off >= 0x100 && off <= 0x3000)
+					return off;
+			}
+		}
+	}
+	return 0;
+}
+
+static int __init ufcs_raw_scan_ic_buf(unsigned long fn, int max_n, u32 fid)
+{
+	int n = warm_fn_insns(fn, max_n);
+	int i, k;
+
+	if (n < 24)
+		return 0;
+	for (i = 0; i < n; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		int reg_imm[32];
+		int base = -1, chip_reg = -1;
+
+		if (!a64_is_movz_w(w) || a64_rd(w) != 1u || a64_movz_imm16(w) != fid)
+			continue;
+		for (k = 0; k < 32; k++)
+			reg_imm[k] = -1;
+
+		for (k = 1; k < 20 && i + k < n; k++) {
+			u32 wk = cv_rd32(fn + (unsigned long)(i + k) * 4);
+
+			if (a64_is_movz_w(wk)) {
+				reg_imm[a64_rd(wk)] = (int)a64_movz_imm16(wk);
+			} else if (a64_is_add_xr(wk) && a64_rd(wk) == 1u) {
+				u32 rm = a64_rm(wk);
+
+				if (reg_imm[rm] >= 0x100) {
+					base = reg_imm[rm];
+					chip_reg = (int)a64_rn(wk);
+					break;
+				}
+			} else if (a64_is_add_xi(wk) && a64_rd(wk) == 1u) {
+				int imm = (int)(a64_imm12(wk) << (((wk >> 22) & 1u) ? 12 : 0));
+				u32 rn = a64_rn(wk);
+
+				if (rn == 1u && reg_imm[1] >= 0) {
+					base = reg_imm[1] + imm;
+					break;
+				}
+				reg_imm[1] = imm;
+				chip_reg = (int)rn;
+				if (k + 1 < 20 && i + k + 1 < n) {
+					u32 wn = cv_rd32(fn + (unsigned long)(i + k + 1) * 4);
+
+					if (a64_is_add_xi(wn) && a64_rd(wn) == 1u &&
+					    a64_rn(wn) == 1u)
+						continue;
+				}
+				if (imm >= 0x100) {
+					base = imm;
+					break;
+				}
+			}
+		}
+
+		if (base < 0x100 || base > 0x4000 || (base & 7) ||
+		    chip_reg < 0 || chip_reg >= 31)
+			continue;
+
+		/* 强校验：后文 5..50 条指令内必须存在 str w*, [x_chip, #base+0x38]（写入 .num） */
+		for (k = 5; k < 50 && i + k < n; k++) {
+			u32 wk = cv_rd32(fn + (unsigned long)(i + k) * 4);
+
+			if (a64_is_str_w(wk) && (int)a64_rn(wk) == chip_reg &&
+			    (int)(a64_imm12(wk) * 4) == base + 0x38)
+				return base;
+		}
+	}
+	return 0;
+}
+
+static int ufcs_raw_pdo_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long chip = (unsigned long)regs->regs[0];
+	int vbus_mv, pdo_max = 0, pie_max = 0, raw_max, i;
+
+	if (!kaddr_valid(chip) || (chip & 7))
+		return 0;
+	if (!kaddr_valid(chip + (unsigned long)g_ur_off_vbus))
+		return 0;
+
+	vbus_mv = (int)puc_rd_u32((const void *)(chip + (unsigned long)g_ur_off_vbus));
+	if (vbus_mv < 4500 || vbus_mv > 32000)
+		return 0;
+
+	if (g_ur_off_pdo > 0 &&
+	    kaddr_valid(chip + (unsigned long)g_ur_off_pdo) &&
+	    kaddr_valid(chip + (unsigned long)g_ur_off_pdo + 0x3C)) {
+		int num = (int)puc_rd_u32((const void *)(chip + (unsigned long)g_ur_off_pdo + 0x38));
+
+		if (num >= 1 && num <= 7) {
+			for (i = 0; i < num; i++) {
+				u64 d = (u64)puc_rd_u64(
+					(const void *)(chip + (unsigned long)g_ur_off_pdo +
+						       (unsigned long)i * 8));
+				int max_v = (int)(((d >> 40) & 0xFFFFULL) * 10ULL);
+				int min_v = (int)(((d >> 24) & 0xFFFFULL) * 10ULL);
+				int max_i = (int)(((d >> 8) & 0xFFFFULL) * 10ULL);
+
+				if (max_v >= vbus_mv && min_v <= vbus_mv &&
+				    max_i >= 500 && max_i <= 20000 && max_i > pdo_max)
+					pdo_max = max_i;
+			}
+		}
+	}
+
+	if (g_ur_off_pie > 0 &&
+	    kaddr_valid(chip + (unsigned long)g_ur_off_pie) &&
+	    kaddr_valid(chip + (unsigned long)g_ur_off_pie + 0x3C)) {
+		int num = (int)puc_rd_u32((const void *)(chip + (unsigned long)g_ur_off_pie + 0x38));
+
+		if (num >= 1 && num <= 7) {
+			for (i = 0; i < num; i++) {
+				u64 d = (u64)puc_rd_u64(
+					(const void *)(chip + (unsigned long)g_ur_off_pie +
+						       (unsigned long)i * 8));
+				int ptype = (int)((d >> 32) & 0x7ULL);
+				int vol_mv = (int)(((d >> 16) & 0xFFFFULL) * 10ULL);
+				int curr_ma = (int)((d & 0xFFFFULL) * 10ULL);
+
+				/* 仅采样 UFCS(ptype==0) 且电压处于当前总线同档 [vbus, vbus+1500mV] */
+				if (ptype == 0 && vol_mv >= vbus_mv && vol_mv <= vbus_mv + 1500 &&
+				    curr_ma >= 500 && curr_ma <= 20000 && curr_ma > pie_max)
+					pie_max = curr_ma;
+			}
+		}
+	}
+
+	raw_max = (pie_max > pdo_max) ? pie_max : pdo_max;
+	atomic_set(&g_ur_vbus_mv, vbus_mv);
+	atomic_set(&g_ur_pdo_imax, pdo_max);
+	atomic_set(&g_ur_pie_imax, pie_max);
+	atomic_set(&g_ur_raw_imax, raw_max);
+	atomic_inc(&g_ur_seq);
+	return 0;
+}
+
+static int ufcs_raw_exit_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	atomic_set(&g_ur_vbus_mv, 0);
+	atomic_set(&g_ur_pdo_imax, 0);
+	atomic_set(&g_ur_pie_imax, 0);
+	atomic_set(&g_ur_raw_imax, 0);
+	atomic_inc(&g_ur_seq);
+	return 0;
+}
+
+static struct kprobe ufcs_raw_kp      = { .pre_handler = ufcs_raw_pdo_pre };
+static struct kprobe ufcs_raw_exit_kp = { .pre_handler = ufcs_raw_exit_pre };
+
+static int ufcs_raw_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	/* 6列：ok vbus_mv pdo_imax pie_imax raw_imax seq */
+	n += int_str(buf + n, ufcs_raw_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_ur_vbus_mv));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_ur_pdo_imax));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_ur_pie_imax));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_ur_raw_imax));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&g_ur_seq) & 0x7FFFFFFF);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops ufcs_raw_stat_ops = { .get = ufcs_raw_stat_get };
+module_param_cb(ufcs_raw_stat, &ufcs_raw_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(ufcs_raw_stat, "read-only raw UFCS PDO/PIE imax: ok vbus_mv pdo_imax pie_imax raw_imax seq");
+
+static void __init ufcs_raw_init_hooks(void)
+{
+	unsigned long fn_pdo_set, fn_pwr, fn_flow;
+
+	fn_pdo_set = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_pdo_set", "oplus_ufcs_pdo_set");
+	fn_pwr = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_get_ufcs_power",
+				   "oplus_ufcs_get_ufcs_power");
+	if (!fn_pdo_set || !fn_pwr || !ufcs_raw_verify_pdo_set(fn_pdo_set)) {
+		pr_warn("cvchg: ufcs_raw 指纹校验未通过，跳过原始 PDO/PIE 采集\n");
+		return;
+	}
+
+	g_ur_off_vbus = ufcs_raw_scan_vbus(fn_pwr);
+	if (!g_ur_off_vbus) {
+		pr_warn("cvchg: ufcs_raw 未解出 ufcs_vbus 偏移，跳过\n");
+		return;
+	}
+
+	fn_flow = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_switch_run_flow",
+				    "oplus_ufcs_switch_run_flow");
+	if (fn_flow) {
+		g_ur_off_pdo = ufcs_raw_scan_ic_buf(fn_flow, 4096, 0x38Du);
+		g_ur_off_pie = ufcs_raw_scan_ic_buf(fn_flow, 4096, 0x391u);
+	}
+	if (!g_ur_off_pie) {
+		unsigned long fn_pie = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_deal_power_info",
+							 "oplus_ufcs_deal_power_info");
+		if (fn_pie)
+			g_ur_off_pie = ufcs_raw_scan_ic_buf(fn_pie, 512, 0x391u);
+	}
+
+	if (!g_ur_off_pdo && !g_ur_off_pie) {
+		pr_warn("cvchg: ufcs_raw 未解出 pdo/pie 偏移，跳过\n");
+		return;
+	}
+
+	if (cv_register_kprobe_mod(&ufcs_raw_kp, "oplus_chg_v2:oplus_ufcs_pdo_set",
+				   "oplus_ufcs_pdo_set") == 0) {
+		ufcs_raw_kp_ok = true;
+		if (cv_register_kprobe_mod(&ufcs_raw_exit_kp, "oplus_chg_v2:oplus_ufcs_force_exit",
+					   "oplus_ufcs_force_exit") == 0)
+			ufcs_raw_exit_kp_ok = true;
+		pr_info("cvchg: ufcs_raw readonly @ %px (vbus=%#x pdo=%#x pie=%#x exit=%d)\n",
+			ufcs_raw_kp.addr, g_ur_off_vbus, g_ur_off_pdo, g_ur_off_pie,
+			ufcs_raw_exit_kp_ok ? 1 : 0);
+	} else {
+		pr_warn("cvchg: register_kprobe(ufcs_raw) failed\n");
+	}
+}
+
 static int __init cvchg_init(void)
 {
 	int ret;
@@ -3576,15 +3887,19 @@ puc_skip:;
 	/* 钩子 F：只读电量计保护板温度 T_FG 观测（绝不阻断 TFG_VOTER） */
 	tfg_init_hook();
 
+	/* 钩子 G：UFCS 适配器原始 PDO/PIE 电流能力只读采集（绝不改写内核字段） */
+	ufcs_raw_init_hooks();
+
 	/* 所有钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
 	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok &&
 	    !pdo_kp_ok && !svooc_curr_kp_ok && !svooc_notify_kp_ok &&
-	    !svooc_warm_kp_ok && !svooc_allow_warm_kp_ok && !svooc_vphy_warm_kp_ok && !tfg_kp_ok) {
+	    !svooc_warm_kp_ok && !svooc_allow_warm_kp_ok && !svooc_vphy_warm_kp_ok &&
+	    !tfg_kp_ok && !ufcs_raw_kp_ok) {
 		pr_err("cvchg: 所有钩子都未注册成功，拒绝加载\n");
 		return -ENOENT;
 	}
 
-	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d svooc=%d/%d/%d+%d/%d tfg=%d) —— 默认全关\n",
+	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d svooc=%d/%d/%d+%d/%d tfg=%d ufcs_raw=%d) —— 默认全关\n",
 		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0,
 		warm_ufcs_mon_ok ? 1 : 0, warm_ufcs_gw_ok ? 1 : 0,
 		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0,
@@ -3592,7 +3907,7 @@ puc_skip:;
 		svooc_curr_kp_ok ? 1 : 0, svooc_notify_kp_ok ? 1 : 0,
 		svooc_warm_kp_ok ? 1 : 0, svooc_allow_warm_kp_ok ? 1 : 0,
 		svooc_vphy_warm_kp_ok ? 1 : 0,
-		tfg_kp_ok ? 1 : 0);
+		tfg_kp_ok ? 1 : 0, ufcs_raw_kp_ok ? 1 : 0);
 	return 0;
 }
 
@@ -3609,6 +3924,14 @@ static void __exit cvchg_exit(void)
 	WRITE_ONCE(svooc_ibus_ma, 0);
 
 	/* 先反注册全部 kprobe，确保没有在途回调会在 restore 之后把改写值再写回去 */
+	if (ufcs_raw_kp_ok) {
+		unregister_kprobe(&ufcs_raw_kp);
+		ufcs_raw_kp_ok = false;
+	}
+	if (ufcs_raw_exit_kp_ok) {
+		unregister_kprobe(&ufcs_raw_exit_kp);
+		ufcs_raw_exit_kp_ok = false;
+	}
 	if (tfg_kp_ok) {
 		unregister_kprobe(&tfg_kp);
 		tfg_kp_ok = false;
