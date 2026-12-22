@@ -452,6 +452,7 @@ fn replay_csv_records(
     let _ = engine.init_session(&StartupObs {
         now_ms: 1000,
         dry_run: false,
+        cvchg_loaded: false,
         init_temp: Some(parsed.rows[0].temp01),
         ht_hold_exists: false,
         plc_on: false,
@@ -647,6 +648,7 @@ fn replay_csv_counterfactual(
     let (init_hw, _) = engine.init_session(&StartupObs {
         now_ms: 1000,
         dry_run: false,
+        cvchg_loaded: false,
         init_temp: Some(parsed.rows[0].temp01),
         ht_hold_exists: false,
         plc_on: false,

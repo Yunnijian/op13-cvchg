@@ -25,7 +25,7 @@ use std::time::Duration;
 use crate::config::load_config_and_policy;
 use crate::device::{PlatformCaps, ProtoDisableMode};
 use crate::sys::{
-    classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cv_set,
+    classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks_opts, cv_set,
     cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
     plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
@@ -245,6 +245,7 @@ struct HwReconciler {
     pdo_on: bool,
     svooc_full_on: bool,
     svooc_warm_on: bool,
+    svooc_init_cap_ma: i64,
     shell_inject_val: Option<i64>,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
@@ -284,8 +285,11 @@ impl HwReconciler {
         true
     }
 
-    fn clear_hooks(&mut self, env: &SysEnv) {
-        clear_kernel_hooks(env);
+    fn clear_hooks(&mut self, env: &SysEnv, keep_svooc_init: bool) {
+        clear_kernel_hooks_opts(env, keep_svooc_init);
+        if !keep_svooc_init {
+            self.svooc_init_cap_ma = 0;
+        }
         shell_temp_inject_clear(env);
         self.full_on = false;
         self.ladder_on = false;
@@ -361,6 +365,19 @@ impl HwReconciler {
             "SVOOC_WARM_HOOK",
         );
 
+        let sv_init_path = env.cvchg_param_dir.join("svooc_init_cap_ma");
+        if sv_init_path.exists() {
+            let cur_init = read_num_val(&sv_init_path);
+            if (h.svooc_init_cap_ma != self.svooc_init_cap_ma || cur_init != h.svooc_init_cap_ma)
+                && cv_set(env, "svooc_init_cap_ma", &h.svooc_init_cap_ma.to_string())
+            {
+                self.svooc_init_cap_ma = h.svooc_init_cap_ma;
+                log_line(&format!("SVOOC_INIT_CAP {}", h.svooc_init_cap_ma));
+            }
+        } else {
+            self.svooc_init_cap_ma = 0;
+        }
+
         if let Some(val) = h.shell_inject_val {
             if self.shell_inject_val != Some(val) || !shell_temp_inject_active(env) {
                 if let Some(tz) = shell_temp_inject_set(env, val) {
@@ -380,7 +397,7 @@ impl HwReconciler {
         if hw.chg_disable {
             if !set_vot_pair(env, "CHG_DISABLE", "1", "1") {
                 // Fail-closed: never release *_CURR when CHG_DISABLE assertion failed.
-                self.clear_hooks(env);
+                self.clear_hooks(env, false);
                 engine.mark_write_fail();
                 return;
             }
@@ -419,7 +436,7 @@ impl HwReconciler {
                     || self.adsp_assist_active
                     || (clear_proto_disables && self.last_proto_switches.is_some());
                 if need_release {
-                    self.clear_hooks(env);
+                    self.clear_hooks(env, hw.hooks.svooc_init_cap_ma > 0);
                     self.ladder_mv_last = 0;
                     self.ladder_fail_logged = false;
                     log_line(&format!(
@@ -448,7 +465,7 @@ impl HwReconciler {
             ControlOut::AdspAssist { vooc_curr_ma } => {
                 // Transitioning from Active UFCS/PPS/AP-SVOOC: clear FV_MAX/GAUGE_UPDATE & active curr first
                 if self.active_proto.is_some() || self.forces_applied {
-                    self.clear_hooks(env);
+                    self.clear_hooks(env, false);
                     clear_control_forces(env, self.chg_disabled);
                     self.active_proto = None;
                     self.forces_applied = false;
@@ -803,6 +820,7 @@ impl Controller {
             pdo_hook_on: self.rec.pdo_on,
             svooc_full_on: self.rec.svooc_full_on,
             svooc_warm_on: self.rec.svooc_warm_on,
+            svooc_init_cap_ma: read_num_val(&self.env.cvchg_param_dir.join("svooc_init_cap_ma")),
             shell_inject_on: self.rec.shell_inject_val.is_some(),
         });
         TickObs {
@@ -978,7 +996,7 @@ impl Controller {
     }
 
     fn cleanup(&mut self) {
-        self.rec.clear_hooks(&self.env);
+        self.rec.clear_hooks(&self.env, false);
         if self.cleanup_done {
             return;
         }
@@ -1017,6 +1035,7 @@ impl Controller {
         let (init_hw, init_ev) = self.engine.init_session(&StartupObs {
             now_ms: now_ms(),
             dry_run: self.env.dry_run,
+            cvchg_loaded: cvchg_loaded(&self.env),
             init_temp: read_battery_log(&self.env).map(|b| b.batt_temp),
             ht_hold_exists: ht_hold_exists(&self.env),
             plc_on,

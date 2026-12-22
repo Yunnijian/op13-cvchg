@@ -91,6 +91,7 @@ pub const fn is_ht_hold_active(
 pub struct StartupObs {
     pub now_ms: u64,
     pub dry_run: bool,
+    pub cvchg_loaded: bool,
     pub init_temp: Option<i64>,
     pub ht_hold_exists: bool,
     pub plc_on: bool,
@@ -111,6 +112,7 @@ pub struct HealthSample {
     pub pdo_hook_on: bool,
     pub svooc_full_on: bool,
     pub svooc_warm_on: bool,
+    pub svooc_init_cap_ma: i64,
     pub shell_inject_on: bool,
 }
 
@@ -188,13 +190,21 @@ pub struct DesiredHooks {
     pub pdo: bool,
     pub svooc_full: bool,
     pub svooc_warm: bool,
+    /// Pre-armed first-handshake SVOOC unlock cap (`svooc_init_cap_ma`, 0 = off).
+    pub svooc_init_cap_ma: i64,
     pub shell_inject_val: Option<i64>,
 }
 
 impl DesiredHooks {
     #[cfg(test)]
     pub const fn any_kernel_hook(self) -> bool {
-        self.full || self.ladder || self.warm || self.pdo || self.svooc_full || self.svooc_warm
+        self.full
+            || self.ladder
+            || self.warm
+            || self.pdo
+            || self.svooc_full
+            || self.svooc_warm
+            || self.svooc_init_cap_ma > 0
     }
 }
 
@@ -799,6 +809,36 @@ impl ControlEngine {
                 .then_some(self.cfg.shell_temp_inject_val)
         };
 
+        let svooc_init_temp_ok = if self.batt.wired_online == 1 {
+            self.batt.batt_temp >= LOW_TEMP_HOLD_01C
+                && self.batt.batt_temp < tb.engage_max.0
+                && self.batt.batt_temp < tb.full_hook_max.0
+        } else {
+            // Startup pre-sample (`init_session`) or brief `PROTO_LOST` (`usb_online=1`,
+            // `wired_online=0`) waiting for SVOOC re-handshake: stay armed unless exiting
+            // or last known battery temp was outside safe bounds.
+            !self.clean_unplug_exit
+                && (self.batt.batt_temp == 0
+                    || (self.batt.batt_temp >= LOW_TEMP_HOLD_01C
+                        && self.batt.batt_temp < tb.engage_max.0
+                        && self.batt.batt_temp < tb.full_hook_max.0))
+        };
+        let svooc_init_cap_ma = if cvchg_loaded
+            && !matches!(self.phase, ChargePhase::Hold(_))
+            && !svooc_hard_stopped
+            && svooc_init_temp_ok
+        {
+            crate::power::desired_svooc_init_cap_ma(
+                self.cfg.svooc_cv_enable,
+                self.cfg.vooc_enable,
+                self.caps.has_ap_voocphy,
+                self.cfg.svooc_cap_max,
+                self.policy.svooc_cap_max().0,
+            )
+        } else {
+            0
+        };
+
         DesiredHw {
             control,
             chg_disable: fs,
@@ -814,6 +854,7 @@ impl ControlEngine {
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
                 svooc_warm: svooc_warm_allow,
+                svooc_init_cap_ma,
                 shell_inject_val,
             },
         }
@@ -1253,7 +1294,12 @@ impl ControlEngine {
         }
         self.ladder_health_ms = obs.now_ms;
         self.session.last_drop_ms = obs.now_ms;
-        (self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), false, false), ev)
+        let mut hw =
+            self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
+        if obs.init_temp.is_some_and(|t| t < LOW_TEMP_HOLD_01C || t >= tb.full_hook_max.0) {
+            hw.hooks.svooc_init_cap_ma = 0;
+        }
+        (hw, ev)
     }
 
     pub fn finish_timer_reset(
@@ -1414,10 +1460,10 @@ impl ControlEngine {
                 Self::log(
                     ev,
                     format!(
-                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sv_full={} sv_warm={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}]",
+                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sv_full={} sv_warm={} sv_init={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}]",
                         u8::from(hs.ladder_hook_on), u8::from(hs.full_hook_on), u8::from(hs.warm_hook_on),
                         u8::from(hs.pdo_hook_on), u8::from(hs.svooc_full_on), u8::from(hs.svooc_warm_on),
-                        u8::from(hs.shell_inject_on),
+                        hs.svooc_init_cap_ma, u8::from(hs.shell_inject_on),
                         u8::from(matches!(self.phase, ChargePhase::Hold(HoldState::PlcBypass { .. }))),
                         b.charge_type, b.batt_temp, b.ui_soc,
                         hs.puc_stat.as_deref().unwrap_or(""),
@@ -1443,8 +1489,11 @@ impl ControlEngine {
             Self::log(ev, format!("{} -> release all & exit", reason));
             self.enter_phase(ChargePhase::Idle, false);
         }
+        let mut hw =
+            self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
+        hw.hooks.svooc_init_cap_ma = 0;
         TickOutput {
-            hw: self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false),
+            hw,
             events: std::mem::take(ev),
             sleep_ms: 0,
             exit_code: Some(1),

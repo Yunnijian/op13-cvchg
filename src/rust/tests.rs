@@ -1965,6 +1965,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "SVOOC_FULL_HOOK=0\n",
         "SVOOC_WARM_HOOK=0\n",
         "SVOOC_IBUS_MA=0\n",
+        "SVOOC_INIT_CAP_MA=0\n",
         "PUC_STAT=10 2 1 0 1 888 0 0\n",
         "FULL_STAT=50 3 1\n",
         "WARM_STAT=1 1 1 440 1 0 0 0 20 2 0\n",
@@ -5307,7 +5308,10 @@ fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
     assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
     assert_eq!(read_trimmed(&param).as_deref(), Some("7300"));
 
-    // SVOOC_CAP_MAX > 12700 clamps to 12700
+    // SVOOC_CAP_MAX > 12700 clamps to 12700; non-100mA step quantizes down cleanly
+    cfg.svooc_cap_max = 6050;
+    assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
+    assert_eq!(read_trimmed(&param).as_deref(), Some("6000"));
     cfg.svooc_cap_max = 15000;
     assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
     assert_eq!(read_trimmed(&param).as_deref(), Some("12700"));
@@ -5324,6 +5328,186 @@ fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
     fs::write(vooc_dt.join("oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
     assert!(sync_svooc_init_cap_for(&env, &cfg, &policy));
     assert_eq!(read_trimmed(&param).as_deref(), Some("0"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
+    use crate::control::thresholds::SvoocStat;
+    use crate::control::{StartupObs, TickObs, TickOutput};
+    use crate::sys::{read_trimmed, BatteryLog};
+    use crate::webui::dispatch_webui;
+
+    let (base, env) = make_temp_env("svooc_init_cap_lifecycle");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
+    fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
+    fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\nSVOOC_CAP_MAX=7300\n").unwrap();
+
+    let init_param = env.cvchg_param_dir.join("svooc_init_cap_ma");
+    let ibus_param = env.cvchg_param_dir.join("svooc_ibus_ma");
+    fs::write(&init_param, "7300\n").unwrap();
+    fs::write(&ibus_param, "0\n").unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("svooc_stat"),
+        "1 1 1 12 73 0 5 0 1 1 440 495 500 1 0 1 1 25 1\n",
+    )
+    .unwrap();
+
+    // 1. P1 regression: Controller startup `init_session` + first `reconcile(Released)` MUST NOT
+    //    wipe pre-armed `svooc_init_cap_ma` back to 0 when AP VOOCPHY + SVOOC_CV_ENABLE=1.
+    let mut ctl = Controller::new(env.clone());
+    let (init_hw, init_ev) = ctl.engine.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(320),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    assert_eq!(init_hw.hooks.svooc_init_cap_ma, 7300);
+    ctl.apply_tick_output(TickOutput {
+        hw: init_hw,
+        events: init_ev,
+        sleep_ms: 0,
+        exit_code: None,
+    });
+    assert_eq!(
+        read_trimmed(&init_param).as_deref(),
+        Some("7300"),
+        "startup reconcile must preserve pre-armed svooc_init_cap_ma"
+    );
+
+    // 2. WebUI status exposes SVOOC_INIT_CAP_MA for diagnostics
+    let (rc, st_out) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(
+        st_out.contains("SVOOC_INIT_CAP_MA=7300\n"),
+        "status must report SVOOC_INIT_CAP_MA=7300:\n{}",
+        st_out
+    );
+
+    // 3. Engage AP SVOOC, then drop to PROTO_LOST (usb_online=1, wired_online=0):
+    //    svooc_init_cap_ma must remain armed for mid-session SVOOC re-handshake.
+    let sv_ok = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 12,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let out_eng = ctl.engine.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            vbat_mv: 4200,
+            ibat_ma: 4800,
+            ui_soc: 60,
+            batt_temp: 340,
+            wired_online: 1,
+            charge_type: 14,
+            wired_vbus_mv: 9200,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    ctl.apply_tick_output(out_eng);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("7300"));
+
+    let out_lost = ctl.engine.step_tick(&TickObs {
+        now_ms: 4000,
+        usb_online: Some(true),
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            vbat_mv: 4180,
+            ibat_ma: 0,
+            ui_soc: 60,
+            batt_temp: 340,
+            wired_online: 0,
+            charge_type: 0,
+            wired_vbus_mv: 5000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(out_lost.hw.hooks.svooc_init_cap_ma, 7300);
+    ctl.apply_tick_output(out_lost);
+    assert_eq!(
+        read_trimmed(&init_param).as_deref(),
+        Some("7300"),
+        "PROTO_LOST release must keep svooc_init_cap_ma armed for re-handshake"
+    );
+
+    // 4. Hot-config update SVOOC_CAP_MAX=6500 updates live param; HighTemp Hold clears to 0
+    let mut cfg2 = ctl.engine.cfg.clone();
+    cfg2.svooc_cap_max = 6500;
+    let pol2 = ctl.engine.policy.clone();
+    let _ = ctl.engine.apply_config_update(cfg2, pol2, 5000, true);
+    let out_cfg = ctl.engine.step_tick(&TickObs {
+        now_ms: 5500,
+        usb_online: Some(true),
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            vbat_mv: 4200,
+            ibat_ma: 4800,
+            ui_soc: 60,
+            batt_temp: 340,
+            wired_online: 1,
+            charge_type: 14,
+            wired_vbus_mv: 9200,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(out_cfg.hw.hooks.svooc_init_cap_ma, 6500);
+    ctl.apply_tick_output(out_cfg);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("6500"));
+
+    // High-temp handover (>= 495) must clear svooc_init_cap_ma to 0
+    let out_ht = ctl.engine.step_tick(&TickObs {
+        now_ms: 7000,
+        usb_online: Some(true),
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            vbat_mv: 4200,
+            ibat_ma: 4800,
+            ui_soc: 60,
+            batt_temp: 496,
+            wired_online: 1,
+            charge_type: 14,
+            wired_vbus_mv: 9200,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(out_ht.hw.hooks.svooc_init_cap_ma, 0);
+    assert!(!out_ht.hw.hooks.any_kernel_hook());
+    ctl.apply_tick_output(out_ht);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("0"));
+
+    // 5. Controller Drop cleanup clears svooc_init_cap_ma to 0
+    fs::write(&init_param, "7300\n").unwrap();
+    drop(ctl);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("0"));
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -73,6 +73,36 @@ pub fn proto_max_cap_full(
     m
 }
 
+/// Desired kernel `svooc_init_cap_ma` (0 = disabled; 300..=12700 mA quantized to 100 mA wire steps).
+/// Single source of truth shared by `service.rs` pre-arming and `control/engine.rs` live reconciliation.
+pub const fn desired_svooc_init_cap_ma(
+    svooc_cv_enable: u8,
+    vooc_enable: u8,
+    has_ap_voocphy: bool,
+    svooc_cap_max: i64,
+    policy_svooc_cap_ma: i64,
+) -> i64 {
+    if svooc_cv_enable == 1 && vooc_enable == 1 && has_ap_voocphy {
+        let raw = if svooc_cap_max > 0 {
+            svooc_cap_max
+        } else {
+            policy_svooc_cap_ma
+        };
+        let clamped = if raw > SVOOC_CAP_MAX_LIMIT {
+            SVOOC_CAP_MAX_LIMIT
+        } else {
+            raw
+        };
+        if clamped >= 300 {
+            (clamped / 100) * 100
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
 /// Compute effective 11V-bus current cap for the active protocol (UFCS/PPS/SVOOC).
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
 /// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters),

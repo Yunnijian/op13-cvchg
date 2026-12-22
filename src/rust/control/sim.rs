@@ -904,6 +904,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     let (init_hw, _) = engine.init_session(&StartupObs {
         now_ms,
         dry_run: false,
+        cvchg_loaded: sc.cvchg_loaded,
         init_temp: Some(sc.start_temp_01c.round() as i64),
         ht_hold_exists: false,
         plc_on: false,

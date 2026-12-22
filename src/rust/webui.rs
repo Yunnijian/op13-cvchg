@@ -230,6 +230,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let hook_svooc_full = read_hook("svooc_full_hook");
     let hook_svooc_warm = read_hook("svooc_warm_hook");
     let svooc_ibus_ma = read_num_val(&env.cvchg_param_dir.join("svooc_ibus_ma"));
+    let svooc_init_cap_ma = read_num_val(&env.cvchg_param_dir.join("svooc_init_cap_ma"));
     let puc_stat = read_trimmed(&env.cvchg_param_dir.join("puc_stat")).unwrap_or_default();
     let full_stat = read_trimmed(&env.cvchg_param_dir.join("full_stat")).unwrap_or_default();
     let warm_stat = read_trimmed(&env.cvchg_param_dir.join("warm_stat")).unwrap_or_default();
@@ -599,6 +600,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("SVOOC_FULL_HOOK={}\n", hook_svooc_full));
     out.push_str(&format!("SVOOC_WARM_HOOK={}\n", hook_svooc_warm));
     out.push_str(&format!("SVOOC_IBUS_MA={}\n", svooc_ibus_ma));
+    out.push_str(&format!("SVOOC_INIT_CAP_MA={}\n", svooc_init_cap_ma));
     out.push_str(&format!("PUC_STAT={}\n", puc_stat));
     out.push_str(&format!("FULL_STAT={}\n", full_stat));
     out.push_str(&format!("WARM_STAT={}\n", warm_stat));

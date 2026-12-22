@@ -20,7 +20,7 @@ use crate::sys::{
     ht_hold_set, kill_module_procs, loaded_ko_abi, other_service_running, pid_alive,
     read_battery_log, read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal,
     shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
-    EXPECTED_KO_ABI, SVOOC_CAP_MAX_LIMIT,
+    EXPECTED_KO_ABI,
 };
 
 const KEEP_LOG: usize = 2;
@@ -483,21 +483,13 @@ pub(crate) fn sync_svooc_init_cap_for(env: &SysEnv, cfg: &Config, policy: &Devic
         return true;
     }
     let caps = PlatformCaps::probe(env);
-    let target_ma = if cfg.svooc_cv_enable == 1 && cfg.vooc_enable == 1 && caps.has_ap_voocphy {
-        let raw = if cfg.svooc_cap_max > 0 {
-            cfg.svooc_cap_max
-        } else {
-            policy.svooc_cap_max().0
-        };
-        let clamped = raw.min(SVOOC_CAP_MAX_LIMIT);
-        if clamped >= 300 {
-            clamped
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    let target_ma = crate::power::desired_svooc_init_cap_ma(
+        cfg.svooc_cv_enable,
+        cfg.vooc_enable,
+        caps.has_ap_voocphy,
+        cfg.svooc_cap_max,
+        policy.svooc_cap_max().0,
+    );
     crate::sys::cv_set(env, "svooc_init_cap_ma", &target_ma.to_string())
 }
 
