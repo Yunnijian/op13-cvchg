@@ -230,6 +230,7 @@ impl PidTestExt for PidState {
             proto: FastProto::from_chgtype(chgtype).unwrap_or(FastProto::Ufcs),
             series,
             vbat: CellMv(vbat_mv),
+            vbus_mv: if v_high_ok { 9000 } else { 5000 },
             ibat_ibus: BusMa(ibat_ibus_ma),
             soc,
             discharging,
@@ -4616,7 +4617,7 @@ fn test_failsafe_memory_derate_and_two_trip_breaker() {
     // Recover below failsafe_recover_mv (4200mV)
     let _ = ctl.engine.step_tick(&mk_obs(4000, 4180, 0));
     assert_eq!(ctl.engine.session.failsafe_trip_count, 1);
-    assert!(ctl.engine.session.conservative_pps);
+    assert!(ctl.engine.session.conservative_cell);
     assert_eq!(ctl.engine.effective_cap_ma(), 3681);
 
     ctl.write_state_file();
@@ -5162,6 +5163,7 @@ fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
             proto: FastProto::Pps,
             series: CellSeries::S2,
             vbat: CellMv(4380),
+            vbus_mv: 9000,
             ibat_ibus: BusMa(2000),
             soc: 50,
             discharging: false,
@@ -6255,6 +6257,235 @@ fn test_ufcs_raw_stat_and_150w_safe_unlock() {
         "150W head with 10A cable should exceed 9100mA yet stay <= 10000mA, got {}",
         max_bus
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
+    use crate::control::{
+        cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, ControlOut, HwTripDetector, HwTripKind,
+        PidState, RegInput, TickEvent,
+    };
+    use crate::webui::dispatch_webui;
+
+    // 1. VBUS headroom bounds scale with setpoint and cap at 9780/9850mV; 20V & 0V/5V/spike are out of band
+    assert_eq!(cp_vbus_headroom_bounds(4470), (9620, 9690));
+    assert_eq!(cp_vbus_headroom_bounds(4550), (9780, 9850));
+    assert_eq!(cp_vbus_headroom_bounds(4560), (9780, 9850));
+    assert!(!is_cp_vbus_in_11v_band(0));
+    assert!(!is_cp_vbus_in_11v_band(5150));
+    assert!(is_cp_vbus_in_11v_band(6500));
+    assert!(is_cp_vbus_in_11v_band(9850));
+    assert!(!is_cp_vbus_in_11v_band(10_400));
+    assert!(!is_cp_vbus_in_11v_band(10_980));
+    assert!(!is_cp_vbus_in_11v_band(20_000));
+
+    // 2. HwTripDetector: 11V rail spike + collapse (0V & GT7Pro partial collapse), direct 0V drop, & zero-FP gates
+    let cfg = Config::default();
+    let eff = compute_eff_thresholds(&cfg, 14);
+    let mut det = HwTripDetector::default();
+    // Startup ibat=0 spike must NEVER fire
+    assert!(det.observe(&eff, 8200, 3800, BusMa(0), false, true, true, 1000).is_none());
+    assert!(det.observe(&eff, 10_980, 3800, BusMa(0), false, true, true, 2000).is_none());
+    assert!(det.observe(&eff, 50, 3800, BusMa(0), false, false, true, 3000).is_none());
+
+    // GT8Pro mid-VBUS/mid-VBAT protocol switch drop (8535mV, 4197mV -> 8mV) must NEVER fire
+    assert!(det.observe(&eff, 8535, 4197, BusMa(6784), false, true, true, 10_000).is_none());
+    assert!(det.observe(&eff, 8, 4198, BusMa(6799), false, false, true, 11_000).is_none());
+
+    // PKG110 11V rail spike (9935 -> 10991 -> 54mV) MUST fire VbusSpikeCollapse
+    assert!(det.observe(&eff, 9935, 4504, BusMa(7229), false, true, true, 20_000).is_none());
+    assert!(det.observe(&eff, 10_991, 4504, BusMa(7224), false, true, true, 21_000).is_none());
+    assert!(det.is_armed());
+    let ev1 = det
+        .observe(&eff, 54, 3889, BusMa(0), false, false, true, 22_000)
+        .expect("11V spike + 0V drop must fire VbusSpikeCollapse");
+    assert_eq!(ev1.kind, HwTripKind::VbusSpikeCollapse);
+    assert_eq!(ev1.pre_ibus, BusMa(7229));
+
+    // GT7Pro 2S UFCS partial collapse (9113 -> 10945 -> 6965mV & 45mA) MUST also fire VbusSpikeCollapse
+    assert!(det.observe(&eff, 9113, 4546, BusMa(2646), false, true, true, 30_000).is_none());
+    assert!(det.observe(&eff, 10_945, 4548, BusMa(2403), false, true, true, 31_000).is_none());
+    let ev2 = det
+        .observe(&eff, 6965, 4249, BusMa(45), false, true, true, 32_500)
+        .expect("11V spike + 7V/45mA collapse must fire VbusSpikeCollapse");
+    assert_eq!(ev2.kind, HwTripKind::VbusSpikeCollapse);
+    assert_eq!(ev2.pre_ibus, BusMa(2646));
+
+    // Direct 0V drop immediately after high VBUS (>=9500mV) MUST fire DirectVbusZero
+    assert!(det.observe(&eff, 9620, 4450, BusMa(5800), false, true, true, 40_000).is_none());
+    let ev3 = det
+        .observe(&eff, 80, 3920, BusMa(0), false, false, true, 41_000)
+        .expect("high-VBUS direct 0V drop must fire DirectVbusZero");
+    assert_eq!(ev3.kind, HwTripKind::DirectVbusZero);
+
+    // 3. SoftRatchet recovery MUST pause during `ir_drop_hold` and when `vbus >= vbus_warn - 120mV`
+    let mut pid = PidState::default();
+    pid.latch_overvolt_soft_cap(BusMa(5500), false);
+    pid.freeze_raise = false;
+    pid.ir_drop_hold = true;
+    let mut g = GaugeTracker::default();
+    g.update_sample(CellMv(4350), CellMa(4500), CellSeries::S2, true, 1000);
+    g.update_sample(CellMv(4360), CellMa(4550), CellSeries::S2, true, 2000);
+    let step_at_vbus = |pid: &mut PidState, vbus: i64, gg: &GaugeTracker| {
+        pid.step(&RegInput {
+            cfg: &cfg,
+            eff: &eff,
+            gauge: gg,
+            proto: FastProto::Svooc,
+            series: CellSeries::S2,
+            vbat: CellMv(4360),
+            vbus_mv: vbus,
+            ibat_ibus: BusMa(4550),
+            soc: 40,
+            discharging: false,
+            v_high_ok: true,
+            cv_only: false,
+            cap: BusMa(7300),
+            tfg_protect: None,
+            thermal_ceil: BusMa(7300),
+            pps_env: None,
+            kernel_safety: None,
+            dt_ms: 1000,
+            target: BusMa(5500),
+            last_written: BusMa(5500),
+            cool_mode: false,
+        })
+    };
+    let _ = step_at_vbus(&mut pid, 9000, &g);
+    g.update_sample(CellMv(4365), CellMa(4560), CellSeries::S2, true, 3000);
+    let _ = step_at_vbus(&mut pid, 9000, &g);
+    assert_eq!(
+        pid.ratchet.cap,
+        Some(BusMa(5500)),
+        "ir_drop_hold must pause SoftRatchet recovery"
+    );
+
+    pid.ir_drop_hold = false;
+    // vbus=9790 >= vbus_warn(9780) blocks both upward raise and ratchet recovery
+    g.update_sample(CellMv(4370), CellMa(4570), CellSeries::S2, true, 4000);
+    let out_warn = step_at_vbus(&mut pid, 9790, &g);
+    assert_eq!(out_warn.adjust, 0, "vbus >= vbus_warn must freeze upward raise");
+    g.update_sample(CellMv(4375), CellMa(4580), CellSeries::S2, true, 5000);
+    let _ = step_at_vbus(&mut pid, 9790, &g);
+    assert_eq!(
+        pid.ratchet.cap,
+        Some(BusMa(5500)),
+        "vbus near warn must pause SoftRatchet recovery"
+    );
+
+    // reset_after_timer_reset clears HwTripDetector armed state
+    let _ = pid.hw_trip.observe(&eff, 9600, 4450, BusMa(4000), false, true, true, 6000);
+    let _ = pid.hw_trip.observe(&eff, 10_980, 4450, BusMa(4000), false, true, true, 7000);
+    assert!(pid.hw_trip.is_armed());
+    pid.reset_after_timer_reset(&eff, CellMv(4100), 8000);
+    assert!(!pid.hw_trip.is_armed());
+
+    // 4. ControlEngine end-to-end: 20V immune, CP_HEADROOM step-down + 500ms fast poll,
+    //    and 2x HW_TRIP locks SOFT_CAP_LOCKED & persists ovp_cap_ma across BUS_DROP.
+    let (base, env) = make_temp_env("cp_headroom_hw_trip");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
+    fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
+    fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\nSVOOC_CAP_MAX=7300\n").unwrap();
+
+    let sv_ok = Some(crate::control::thresholds::SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 10,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: vbus_mv,
+            ui_soc: 30,
+            vbat_mv,
+            ibat_ma,
+            batt_temp: 390,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // Engage and verify 20V rail never triggers CP_HEADROOM
+    let _ = ctl.engine.step_tick(&mk_obs(1000, 4050, 8000, 9000));
+    let out_20v = ctl.engine.step_tick(&mk_obs(2000, 4100, 12_000, 20_000));
+    assert!(
+        !out_20v
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Csv(r) if r.note == "CP_HEADROOM" || r.note == "HW_TRIP")),
+        "20V rail must not trigger 11V CP_HEADROOM or HW_TRIP"
+    );
+
+    // Fast polling (500ms) when vbus >= vbus_warn - 180 (9600mV) even while vbat < warn
+    let out_fast = ctl.engine.step_tick(&mk_obs(3000, 4350, 11_000, 9650));
+    assert_eq!(out_fast.sleep_ms, 500, "near-warn VBUS must accelerate poll to 500ms");
+
+    // Proactive CP_HEADROOM step-down at vbus=9860 >= 9850mV
+    let out_cp = ctl.engine.step_tick(&mk_obs(4000, 4440, 12_000, 9860));
+    assert!(
+        out_cp
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Csv(r) if r.note == "CP_HEADROOM")),
+        "vbus=9860mV must trigger proactive CP_HEADROOM step-down"
+    );
+    assert!(matches!(out_cp.hw.control, ControlOut::Active { bus_ma, .. } if bus_ma < 6000));
+
+    // Episode 1 & 2 HW_TRIP within 120s -> SOFT_CAP_LOCKED + persisted ovp_cap_ma
+    let _ = ctl.engine.step_tick(&mk_obs(6000, 4460, 11_000, 9750));
+    let _ = ctl.engine.step_tick(&mk_obs(7000, 4460, 11_000, 10_990));
+    let out_t1 = ctl.engine.step_tick(&mk_obs(8000, 3900, 0, 54));
+    assert!(out_t1.events.iter().any(|e| matches!(e, TickEvent::Csv(r) if r.note == "HW_TRIP")));
+    assert!(ctl.engine.target_ma() <= 4700, "1st HW_TRIP must derate to ~85% of 5500mA, got {}", ctl.engine.target_ma());
+
+    let _ = ctl.engine.step_tick(&mk_obs(15_000, 4420, 9000, 9600));
+    let _ = ctl.engine.step_tick(&mk_obs(16_000, 4420, 9000, 10_985));
+    let out_t2 = ctl.engine.step_tick(&mk_obs(17_000, 3910, 0, 62));
+    assert!(
+        out_t2.events.iter().any(|e| matches!(e, TickEvent::Csv(r) if r.note == "SOFT_CAP_LOCK")),
+        "2nd HW_TRIP within 120s must lock SOFT_CAP_LOCKED"
+    );
+    assert!(
+        ctl.engine.session.ovp_cap_ma.is_some_and(|c| c.0 <= 3900),
+        "2nd HW_TRIP must persist locked cap into SessionMemory.ovp_cap_ma, got {:?}",
+        ctl.engine.session.ovp_cap_ma
+    );
+    assert!(ctl.engine.session.conservative_cell);
+
+    // WebUI csv_read counts HW_TRIP under PROTECT_HITS
+    let csv_name = "cvchg-run-1799999998.csv";
+    let csv_body = "\
+epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+1799999998.0,init,,,,,,,start series=1S\n\
+1799999998.5,35,4460,11000,390,9860,14,5600,CP_HEADROOM\n\
+1799999999.0,35,3900,0,390,54,14,4700,HW_TRIP\n";
+    fs::create_dir_all(&env.log_dir).unwrap();
+    fs::write(env.log_dir.join(csv_name), csv_body).unwrap();
+    let (rc, wout) = dispatch_webui(&env, &["csv_read".into(), csv_name.into()]);
+    assert_eq!(rc, 0, "{}", wout);
+    assert!(wout.contains("PROTECT_HITS=1\n"), "HW_TRIP must count in PROTECT_HITS:\n{}", wout);
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -14,8 +14,9 @@ use std::process::Command;
 
 use crate::control::engine::{ControlEngine, ControlOut, StartupObs, TickEvent, TickObs};
 use crate::control::sim::{policy_and_config_for_model, Rc2Params, Rc2State};
+use crate::control::thresholds::SvoocStat;
 use crate::sys::BatteryLog;
-use crate::units::{CellMa, CellSeries};
+use crate::units::{CellMa, CellSeries, Temp01C};
 
 #[derive(Clone, Debug)]
 struct CsvRecord {
@@ -97,13 +98,14 @@ fn parse_csv_str(content: &str) -> ParsedCsv {
     ParsedCsv { series_hint, rows }
 }
 
-/// Companion-log metadata extracted (if `cvchg.log` / `cvchg.log.1` sits alongside the CSV).
+/// Companion-log metadata extracted (from same dir or sibling `../logs/` & `../manifest.txt`).
 #[derive(Clone, Debug, Default)]
 struct CompanionMeta {
     model: Option<String>,
     thermal_target: Option<i64>,
     ufcs_power_mw: Option<i64>,
     pps_power_mw: Option<i64>,
+    svooc_power_mw: Option<i64>,
 }
 
 fn parse_kv_i64(line: &str, key: &str) -> Option<i64> {
@@ -118,8 +120,34 @@ fn scan_companion_logs(csv_path: &Path) -> CompanionMeta {
     let Some(dir) = csv_path.parent() else {
         return meta;
     };
-    for name in &["cvchg.log", "cvchg.log.1"] {
-        let lp = dir.join(name);
+    let mut log_candidates = vec![dir.join("cvchg.log"), dir.join("cvchg.log.1")];
+    if dir.file_name().and_then(|n| n.to_str()) == Some("csv") {
+        if let Some(bundle_root) = dir.parent() {
+            log_candidates.push(bundle_root.join("logs/cvchg.log"));
+            log_candidates.push(bundle_root.join("logs/cvchg.log.1"));
+            if let Ok(mf) = fs::read_to_string(bundle_root.join("manifest.txt")) {
+                for line in mf.lines() {
+                    if meta.model.is_none() {
+                        if let Some(v) = line
+                            .strip_prefix("model=")
+                            .or_else(|| line.strip_prefix("DEVICE_MODEL="))
+                        {
+                            let m = v.trim();
+                            if !m.is_empty() {
+                                meta.model = Some(m.to_string());
+                            }
+                        }
+                    }
+                    if meta.thermal_target.is_none() {
+                        if let Some(v) = line.strip_prefix("CFG_THERMAL_TARGET=") {
+                            meta.thermal_target = v.trim().parse::<i64>().ok();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for lp in log_candidates {
         let Ok(txt) = fs::read_to_string(&lp) else {
             continue;
         };
@@ -142,6 +170,9 @@ fn scan_companion_logs(csv_path: &Path) -> CompanionMeta {
             if line.contains("CAP proto=8 power=") && meta.pps_power_mw.is_none() {
                 meta.pps_power_mw = parse_kv_i64(line, "power=");
             }
+            if line.contains("CAP proto=14 power=") && meta.svooc_power_mw.is_none() {
+                meta.svooc_power_mw = parse_kv_i64(line, "power=");
+            }
         }
     }
     meta
@@ -161,6 +192,12 @@ fn infer_power_mw(rows: &[CsvRecord], proto: i64, meta: &CompanionMeta, cap_max_
             }
         }
         return 55_000;
+    }
+    if proto == 14 {
+        if let Some(mw) = meta.svooc_power_mw {
+            return mw;
+        }
+        return (cap_max_ma * 11).max(65_000);
     }
     if proto == 15 {
         if let Some(mw) = meta.ufcs_power_mw {
@@ -405,6 +442,8 @@ struct ReplaySummary {
     failsafe_breaker: bool,
     hard_red_events: usize,
     emerg_events: usize,
+    cp_headroom_events: usize,
+    hw_trip_events: usize,
     timer_resets: usize,
     high_r_latched: bool,
     soft_cap_locked: bool,
@@ -437,6 +476,23 @@ fn replay_csv_records(
     if let Some(s) = parsed.series_hint {
         cfg.cell_series = s;
     }
+    let has_svooc = parsed.rows.iter().any(|r| r.chgtype == 14);
+    if has_svooc && caps.has_ap_voocphy {
+        cfg.svooc_cv_enable = 1;
+    }
+    let svooc_stat = (has_svooc && caps.has_ap_voocphy).then_some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
     let (mut engine, _) = ControlEngine::new(cfg, policy.clone(), caps, true);
 
     let mut sum = ReplaySummary {
@@ -458,11 +514,12 @@ fn replay_csv_records(
         plc_on: false,
         plc_status: "0".to_string(),
         warm_stat: None,
-        svooc_stat: None,
+        svooc_stat,
     });
 
     let ufcs_mw = infer_power_mw(&parsed.rows, 15, meta, policy.cap_max.0);
     let pps_mw = infer_power_mw(&parsed.rows, 8, meta, policy.pps_cap_max.0);
+    let svooc_mw = infer_power_mw(&parsed.rows, 14, meta, policy.svooc_cap_max().0);
 
     let mut last_now_ms: u64 = 1000;
     let mut diff_sum: i64 = 0;
@@ -497,6 +554,7 @@ fn replay_csv_records(
         };
         let power_mw = match row.chgtype {
             15 => ufcs_mw,
+            14 => svooc_mw,
             8 => pps_mw,
             _ => 0,
         };
@@ -509,7 +567,7 @@ fn replay_csv_records(
             adapter_imax: 0,
             ufcs_raw_stat: None,
             warm_stat: None,
-            svooc_stat: None,
+            svooc_stat,
             tfg_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
@@ -546,6 +604,8 @@ fn replay_csv_records(
                     "FAILSAFE_BREAKER" => sum.failsafe_breaker = true,
                     "HARD_RED" => sum.hard_red_events += 1,
                     "EMERG" => sum.emerg_events += 1,
+                    "CP_HEADROOM" => sum.cp_headroom_events += 1,
+                    "HW_TRIP" => sum.hw_trip_events += 1,
                     "HIGH_TEMP_RELEASE" => sum.high_temp_releases += 1,
                     "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => sum.low_temp_holds += 1,
                     "SOFT_CAP_LOCK" => sum.soft_cap_locked = true,
@@ -627,6 +687,23 @@ fn replay_csv_counterfactual(
         policy.cell_series = CellSeries::from_u8(s).unwrap_or(policy.cell_series);
     }
     let series = policy.cell_series;
+    let has_svooc = parsed.rows.iter().any(|r| r.chgtype == 14);
+    if has_svooc && caps.has_ap_voocphy {
+        cfg.svooc_cv_enable = 1;
+    }
+    let svooc_stat = (has_svooc && caps.has_ap_voocphy).then_some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
     let (mut engine, _) = ControlEngine::new(cfg, policy.clone(), caps, true);
 
     let mut sum = ReplaySummary {
@@ -654,11 +731,12 @@ fn replay_csv_counterfactual(
         plc_on: false,
         plc_status: "0".to_string(),
         warm_stat: None,
-        svooc_stat: None,
+        svooc_stat,
     });
 
     let ufcs_mw = infer_power_mw(&parsed.rows, 15, meta, policy.cap_max.0);
     let pps_mw = infer_power_mw(&parsed.rows, 8, meta, policy.pps_cap_max.0);
+    let svooc_mw = infer_power_mw(&parsed.rows, 14, meta, policy.svooc_cap_max().0);
 
     let mut rc2_delta = Rc2State::default();
     let mut delta_temp_01c = 0.0f64;
@@ -698,6 +776,7 @@ fn replay_csv_counterfactual(
         let v_high = row.vbus_mv > if row.chgtype == 8 { 5500 } else { 6500 };
         let power_mw = match row.chgtype {
             15 => ufcs_mw,
+            14 => svooc_mw,
             8 => pps_mw,
             _ => 0,
         };
@@ -806,7 +885,7 @@ fn replay_csv_counterfactual(
             adapter_imax: 0,
             ufcs_raw_stat: None,
             warm_stat: None,
-            svooc_stat: None,
+            svooc_stat,
             tfg_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
@@ -857,6 +936,8 @@ fn replay_csv_counterfactual(
                     "FAILSAFE_BREAKER" => sum.failsafe_breaker = true,
                     "HARD_RED" => sum.hard_red_events += 1,
                     "EMERG" => sum.emerg_events += 1,
+                    "CP_HEADROOM" => sum.cp_headroom_events += 1,
+                    "HW_TRIP" => sum.hw_trip_events += 1,
                     "HIGH_TEMP_RELEASE" => sum.high_temp_releases += 1,
                     "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => sum.low_temp_holds += 1,
                     "SOFT_CAP_LOCK" => sum.soft_cap_locked = true,
@@ -973,6 +1054,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note
         thermal_target: Some(450),
         ufcs_power_mw: Some(100_000),
         pps_power_mw: None,
+        ..Default::default()
     };
     let rep = replay_csv_records(&parsed, "PJZ110", &meta, false);
     assert!(rep.engaged_rows >= 6, "expected engaged rows, got {:?}", rep);
@@ -1041,6 +1123,7 @@ fn replay_system_id_and_delta_response_counterfactual_mitigates_ovp() {
         thermal_target: Some(450),
         ufcs_power_mw: None,
         pps_power_mw: Some(55_000),
+        ..Default::default()
     };
     let ol = replay_csv_records(&parsed, "PJZ110", &meta, false);
     let cf = replay_csv_counterfactual(&parsed, "PJZ110", &meta, false);
@@ -1113,7 +1196,7 @@ fn replay_local_issue_corpus_when_present() {
             .display()
             .to_string();
         eprintln!(
-            "[REPLAY] {:<48} model={:<7} rows={:4} OL(fs={}/{} hr={:4} em={:4} vmax={}) CF(fs={}/{} hr={:4} em={:4} vmax={} R={:.0}/{:.0}/{:.0}mO n={} rmse={:.1} dI={:+.0} max|dV|={:.0} max|dT|={:.1})",
+            "[REPLAY] {:<48} model={:<7} rows={:4} OL(fs={}/{} hr={:4} em={:4} cp={:2} hwt={:2} lock={} vmax={}) CF(fs={}/{} hr={:4} em={:4} cp={:2} hwt={:2} lock={} vmax={} R={:.0}/{:.0}/{:.0}mO n={} rmse={:.1} dI={:+.0} max|dV|={:.0} max|dT|={:.1})",
             rel.chars().take(48).collect::<String>(),
             model,
             rep.rows,
@@ -1121,11 +1204,17 @@ fn replay_local_issue_corpus_when_present() {
             rep.failsafe_latches,
             rep.hard_red_events,
             rep.emerg_events,
+            rep.cp_headroom_events,
+            rep.hw_trip_events,
+            u8::from(rep.soft_cap_locked),
             rep.max_vbat_mv,
             cf.replay.failsafe_events,
             cf.replay.failsafe_latches,
             cf.replay.hard_red_events,
             cf.replay.emerg_events,
+            cf.replay.cp_headroom_events,
+            cf.replay.hw_trip_events,
+            u8::from(cf.replay.soft_cap_locked),
             cf.replay.max_vbat_mv,
             cf.model.rc2.r0_mohm,
             cf.model.rc2.r1_mohm,
@@ -1155,6 +1244,12 @@ fn replay_local_issue_corpus_when_present() {
             assert!(
                 !rep.high_r_latched && !cf.replay.high_r_latched,
                 "Tier-1 healthy OP13 baseline {} must not false-positive HIGH_R_MODE",
+                rel
+            );
+            assert_eq!(
+                rep.cp_headroom_events + rep.hw_trip_events,
+                0,
+                "Tier-1 healthy OP13 baseline {} must not false-positive CP_HEADROOM/HW_TRIP",
                 rel
             );
             assert!(

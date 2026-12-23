@@ -1340,7 +1340,13 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         }
         if matches!(
             note,
-            "FAILSAFE" | "FAILSAFE_BREAKER" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP"
+            "FAILSAFE"
+                | "FAILSAFE_BREAKER"
+                | "HARD_RED"
+                | "EMERG"
+                | "HW_TRIP"
+                | "HIGH_TEMP_RELEASE"
+                | "BUS_DROP"
         ) {
             prot += 1;
         }

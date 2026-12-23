@@ -4,9 +4,13 @@
 // and outputs a declarative `DesiredHw` snapshot reconciled idempotently by the thin I/O shell.
 
 use crate::config::Config;
-use crate::control::arbiter::{StageBVotes, TwoStageArbiter, VoteSource, MAX_STEP_EMERG_PCT};
+use crate::control::arbiter::{
+    CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource, MAX_STEP_EMERG_PCT,
+};
 use crate::control::pid::{
-    GaugeTracker, PidState, RegInput, COOL_TEMP_MAX_01C, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
+    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, GaugeTracker, PidState, RegInput,
+    COOL_TEMP_MAX_01C, CP_VBUS_CUT_MIN_INTERVAL_MS, CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV,
+    HW_TRIP_DERATE_PCT, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
 use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput};
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
@@ -393,7 +397,7 @@ pub struct SessionMemory {
     pub failsafe_trip_count: u8,
     pub ovp_cap_ma: Option<BusMa>,
     pub ovp_backoff_mv: i64,
-    pub conservative_pps: bool,
+    pub conservative_cell: bool,
 }
 
 pub struct ControlEngine {
@@ -1662,7 +1666,7 @@ impl ControlEngine {
             let next_cap = compute_failsafe_derate_cap(trip_ibus, new_tgt, floor, self.cap_current, self.session.ovp_cap_ma);
             self.session.ovp_cap_ma = Some(next_cap);
             self.session.ovp_backoff_mv = FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV;
-            self.session.conservative_pps = true;
+            self.session.conservative_cell = true;
             self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch), false);
             Self::log(
                 ev,
@@ -1820,7 +1824,7 @@ impl ControlEngine {
             self.last_chgtype = next;
             self.session.ovp_cap_ma = None;
             self.session.ovp_backoff_mv = 0;
-            self.session.conservative_pps = false;
+            self.session.conservative_cell = false;
             if self.is_engaged() {
                 if let Some(np) = FastProto::from_chgtype(next).filter(|&p| {
                     self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref())
@@ -1928,7 +1932,7 @@ impl ControlEngine {
 
         // ENGAGE transition
         let mut active = ActiveSession::new(proto, now);
-        if self.session.conservative_pps {
+        if self.session.conservative_cell {
             active.pid.dcir.high_r_mode = true;
         }
         active.gauge.resync_baseline_sample(
@@ -2121,6 +2125,17 @@ impl ControlEngine {
             }
         };
         if drop_now && !self.session.dropped_to_5v {
+            if let Some(a) = self.active() {
+                if a.pid.ratchet.episodes > 0 {
+                    if let Some(sc) = a.pid.ratchet.cap {
+                        self.session.ovp_cap_ma = Some(
+                            self.session
+                                .ovp_cap_ma
+                                .map_or(sc, |prev| BusMa(prev.0.min(sc.0))),
+                        );
+                    }
+                }
+            }
             self.session.drop_count += 1;
             self.session.last_drop_ms = now;
             self.session.drop_soc_ref = self.batt.ui_soc;
@@ -2207,6 +2222,189 @@ impl ControlEngine {
             return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, tfg_protect, false);
         }
 
+        // Universal hardware-trip collapse detector (11V open-circuit spike + collapse or
+        // direct high-VBUS/high-load 0V collapse) -> immediate 85% derate via SoftRatchet.
+        let hw_trip_ev = {
+            let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
+            if a.renegotiate_until_ms == 0 {
+                a.pid.hw_trip.observe(
+                    &self.eff,
+                    self.batt.wired_vbus_mv,
+                    self.batt.vbat_mv,
+                    ibat_ibus,
+                    self.batt.discharging,
+                    v_high,
+                    a.saw_high_v,
+                    now,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(trip) = hw_trip_ev {
+            let (target_cur, last_wr) = {
+                let a = self.active().expect("active");
+                (a.target, a.last_written)
+            };
+            let base = if target_cur.0 > 0 {
+                trip.pre_ibus.0.min(target_cur.0)
+            } else {
+                trip.pre_ibus.0
+            };
+            let floor = self.cfg.derate_floor_ma.clamp(300, eff_cap.max(300));
+            let min_keep = floor.max(500).min(eff_cap.max(300));
+            let raw_cut = (base * HW_TRIP_DERATE_PCT / 100).max(min_keep);
+            let cand = StageACandidate {
+                kind: CandidateKind::OverVoltCut,
+                target: BusMa(raw_cut.max(300)),
+                adjust: -1,
+                wants_write: true,
+                force_write: true,
+            };
+            let dec = TwoStageArbiter::arbitrate(
+                cand,
+                StageBVotes {
+                    cap: Some(BusMa(eff_cap.max(300))),
+                    tfg_protect,
+                    thermal: Some(BusMa(ceiling.0.max(300))),
+                    pps_env: None,
+                    kernel_safety,
+                },
+                last_wr,
+            );
+            let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
+                BusMa(dec.target.0.max(0))
+            } else {
+                BusMa(dec.target.0.max(300).min(eff_cap.max(300)))
+            };
+            let perm_cv = cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
+            let (locked_now, episodes, locked, soft_cap) = {
+                let a = self.active_mut().expect("active");
+                a.target = new_tgt;
+                a.pid.ir_drop_hold = true;
+                a.pid.seen_warn_vbat = true;
+                let l = a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, now);
+                (
+                    l,
+                    a.pid.ratchet.episodes,
+                    a.pid.ratchet.locked,
+                    a.pid.ratchet.cap.map_or(new_tgt.0, |c| c.0),
+                )
+            };
+            if locked_now {
+                let cap_lock = BusMa(soft_cap);
+                self.session.ovp_cap_ma = Some(
+                    self.session
+                        .ovp_cap_ma
+                        .map_or(cap_lock, |p| BusMa(p.0.min(cap_lock.0))),
+                );
+                self.session.conservative_cell = true;
+            }
+            self.note_win_voter(&mut ev, dec.win_voter, new_tgt, true);
+            Self::log(
+                &mut ev,
+                format!(
+                    "HW_TRIP_DERATE kind={} pre_ibus={}mA pre_vbus={}mV spike_vbus={}mV -> target={}mA win={} ep={} lock={}",
+                    trip.kind.as_str(),
+                    trip.pre_ibus.0,
+                    trip.pre_vbus_mv,
+                    trip.spike_vbus_mv,
+                    new_tgt.0,
+                    dec.win_voter.as_str(),
+                    episodes,
+                    u8::from(locked)
+                ),
+            );
+            self.csv(&mut ev, "HW_TRIP");
+            if locked_now {
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "SOFT_CAP_LOCKED cap={}mA episodes={} (via HW_TRIP) -> hold platform until unplug/proto_switch",
+                        soft_cap, episodes
+                    ),
+                );
+                self.csv(&mut ev, "SOFT_CAP_LOCK");
+            }
+            return self.finish_tick(obs, ev, 500, true);
+        }
+
+        // Universal 11V direct-charge CP VBUS headroom soft-max step-down (proactive guard
+        // preventing high external path resistance from tripping 10.0V/10.5V CP VBUS_OVP).
+        let (vbus_warn, vbus_soft_max) = cp_vbus_headroom_bounds(self.eff.setpoint);
+        if v_high
+            && !self.batt.discharging
+            && ibat_ibus.0 >= 500
+            && is_cp_vbus_in_11v_band(self.batt.wired_vbus_mv)
+            && self.batt.wired_vbus_mv >= vbus_soft_max
+        {
+            let (cooldown_ok, target_cur, last_wr) = {
+                let a = self.active().expect("active");
+                (
+                    now.saturating_sub(a.pid.last_vbus_cut_ms) >= CP_VBUS_CUT_MIN_INTERVAL_MS,
+                    a.target,
+                    a.last_written,
+                )
+            };
+            if cooldown_ok {
+                let base = ibat_ibus.0.min(target_cur.0).max(300);
+                let min_step = match proto {
+                    FastProto::Ufcs => 50,
+                    FastProto::Svooc | FastProto::Pps => 100,
+                };
+                let floor = self.cfg.derate_floor_ma.clamp(300, eff_cap.max(300));
+                let min_keep = floor.max(500).min(eff_cap.max(300));
+                let raw_cut = (base * (100 - CP_VBUS_CUT_PCT) / 100)
+                    .min(base - min_step)
+                    .max(min_keep);
+                let cand = StageACandidate {
+                    kind: CandidateKind::OverVoltCut,
+                    target: BusMa(raw_cut.max(300)),
+                    adjust: -1,
+                    wants_write: true,
+                    force_write: true,
+                };
+                let dec = TwoStageArbiter::arbitrate(
+                    cand,
+                    StageBVotes {
+                        cap: Some(BusMa(eff_cap.max(300))),
+                        tfg_protect,
+                        thermal: Some(BusMa(ceiling.0.max(300))),
+                        pps_env: None,
+                        kernel_safety,
+                    },
+                    last_wr,
+                );
+                let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
+                    BusMa(dec.target.0.max(0))
+                } else {
+                    BusMa(dec.target.0.max(300).min(eff_cap.max(300)))
+                };
+                let perm_cv = cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
+                if let Some(a) = self.active_mut() {
+                    a.target = new_tgt;
+                    a.pid.last_vbus_cut_ms = now;
+                    a.pid.integral = 0;
+                    a.pid.ratchet.latch_emerg(new_tgt, perm_cv);
+                }
+                self.note_win_voter(&mut ev, dec.win_voter, new_tgt, true);
+                Self::log(
+                    &mut ev,
+                    format!(
+                        "CP_HEADROOM vbus={} >= {} vbat={} ibat={} -> target={}mA win={}",
+                        self.batt.wired_vbus_mv,
+                        vbus_soft_max,
+                        self.batt.vbat_mv,
+                        self.batt.ibat_ma,
+                        new_tgt.0,
+                        dec.win_voter.as_str()
+                    ),
+                );
+                self.csv(&mut ev, "CP_HEADROOM");
+                return self.finish_tick(obs, ev, 500, true);
+            }
+        }
+
         // Stage A PID / PPS envelope + Stage B Min-Vote arbitration
         let (error, cool_mode, series, vbat) = (
             self.eff.setpoint - self.batt.vbat_mv,
@@ -2214,7 +2412,7 @@ impl ControlEngine {
             self.policy.cell_series,
             CellMv(self.batt.vbat_mv),
         );
-        let (out, new_ir, new_hr, r_mohm, dv, di, di_ibus, integral) = {
+        let (out, new_ir, new_hr, r_mohm, dv, di, di_ibus, integral, trip_armed) = {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
             let (was_ir, was_hr) = (a.pid.ir_drop_hold, a.pid.dcir.high_r_mode);
             a.pid.observe_dynamics(&self.eff, &a.gauge, series, vbat, v_high, self.batt.led_on);
@@ -2243,6 +2441,7 @@ impl ControlEngine {
                 proto,
                 series,
                 vbat,
+                vbus_mv: self.batt.wired_vbus_mv,
                 ibat_ibus,
                 soc: self.batt.ui_soc,
                 discharging: self.batt.discharging,
@@ -2268,6 +2467,7 @@ impl ControlEngine {
                 a.gauge.di_ma,
                 a.gauge.effective_di_ibus(series, v_high),
                 a.pid.integral,
+                a.pid.hw_trip.is_armed(),
             )
         };
 
@@ -2281,7 +2481,16 @@ impl ControlEngine {
         self.note_win_voter(&mut ev, out.win_voter, out.target_current, out.should_write);
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
 
-        let sleep_ms = proto.cv_poll_ms(self.batt.vbat_mv, &self.eff);
+        let mut sleep_ms = proto.cv_poll_ms(self.batt.vbat_mv, &self.eff);
+        if trip_armed
+            || (v_high
+                && !self.batt.discharging
+                && ibat_ibus.0 >= 500
+                && is_cp_vbus_in_11v_band(self.batt.wired_vbus_mv)
+                && self.batt.wired_vbus_mv >= vbus_warn - CP_VBUS_FAST_POLL_MARGIN_MV)
+        {
+            sleep_ms = sleep_ms.min(500);
+        }
         self.finish_tick(obs, ev, sleep_ms, out.force_write)
     }
 

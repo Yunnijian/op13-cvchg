@@ -327,6 +327,9 @@ enum DisturbanceKind {
     SwitchProto { proto: i64, power_mw: i64 },
     /// Hardware runaway OVP fault (adds voltage surge whenever charging current > 400mA).
     OvpSurge { extra_mv: f64 },
+    /// Simulated CP/adapter open-circuit 11V rail spike (first 1.0s) + brief collapse without 5V drop
+    /// (models GT7Pro 2S UFCS row 959..965 where VBUS jumps to 10.945V then drops to ~7V & ~0A).
+    CpSpikeTransient { spike_vbus_mv: f64, collapse_vbus_mv: f64 },
     /// Physical USB unplug.
     Unplug,
 }
@@ -340,6 +343,11 @@ struct SimScenario {
     start_temp_01c: f64,
     ambient_temp_01c: f64,
     base_r_mohm: f64,
+    /// External bus-referred path resistance between VBUS/CP and fuel-gauge VBAT (mΩ; e.g. 140mΩ on aging 1S).
+    cp_ext_r_mohm: f64,
+    /// Optional CP hardware VBUS_OVP trip threshold (mV; 0 = disabled). When reached, models 1s 10.98V
+    /// open-circuit rail spike followed by 2s 0V/5V adapter reset and re-handshake.
+    cp_vbus_ovp_mv: f64,
     /// Slow solid-phase diffusion resistance fraction of `r_eff` (default `0.20`).
     r2_frac: f64,
     /// Slow solid-phase diffusion time constant (s, default `35.0`).
@@ -369,6 +377,8 @@ impl SimScenario {
             start_temp_01c: 320.0,
             ambient_temp_01c: 260.0,
             base_r_mohm: 44.0,
+            cp_ext_r_mohm: 0.0,
+            cp_vbus_ovp_mv: 0.0,
             r2_frac: 0.20,
             tau2_s: 35.0,
             cell_capacity_mah: 3000.0, // 2S 6000mAh pack -> 3000mAh per cell
@@ -410,6 +420,9 @@ struct SimReport {
     failsafe_breaker: bool,
     hard_red_events: usize,
     emerg_events: usize,
+    cp_headroom_events: usize,
+    hw_trip_events: usize,
+    cp_ovp_trips: usize,
     bus_drop_events: usize,
     timer_reset_events: usize,
     high_temp_releases: usize,
@@ -458,6 +471,9 @@ struct SimPlant {
     actual_vbus_mv: f64,
     uvlo_until_ms: u64,
     uvlo_trips: usize,
+    cp_ovp_spike_until_ms: u64,
+    cp_ovp_drop_until_ms: u64,
+    cp_ovp_trips: usize,
     chg_disabled: bool,
     forces_active: bool,
     throttle_cleared_at_s: f64,
@@ -518,6 +534,9 @@ impl SimPlant {
             actual_vbus_mv: vbus0,
             uvlo_until_ms: 0,
             uvlo_trips: 0,
+            cp_ovp_spike_until_ms: 0,
+            cp_ovp_drop_until_ms: 0,
+            cp_ovp_trips: 0,
             chg_disabled: false,
             forces_active: false,
             throttle_cleared_at_s: -1.0,
@@ -630,6 +649,7 @@ impl SimPlant {
             let mut throttle_cap: Option<f64> = None;
             let mut ext_heat_rate = 0.0;
             let mut ovp_surge_mv = 0.0;
+            let mut cp_spike_override: Option<(f64, bool)> = None;
             let mut unplugged = false;
             let mut ks = KernelSafetyParseResult::default();
 
@@ -666,6 +686,16 @@ impl SimPlant {
                             self.power_mw = power_mw;
                         }
                         DisturbanceKind::OvpSurge { extra_mv } => ovp_surge_mv += extra_mv,
+                        DisturbanceKind::CpSpikeTransient {
+                            spike_vbus_mv,
+                            collapse_vbus_mv,
+                        } => {
+                            if sub_s < d.start_s + 1.0 {
+                                cp_spike_override = Some((spike_vbus_mv, true));
+                            } else {
+                                cp_spike_override = Some((collapse_vbus_mv, false));
+                            }
+                        }
                         DisturbanceKind::Unplug => unplugged = true,
                     }
                 }
@@ -711,9 +741,27 @@ impl SimPlant {
                 target.max(0.0)
             };
 
-            // Charger current & VBUS dynamics with cable IR drop & optional natural UVLO
-            let mut high_v = !force_vbus_5v && !uvlo_active && !self.chg_disabled && !plc_on;
-            if !high_v {
+            // Charger current & VBUS dynamics with cable IR drop, external CP path resistance & OVP/UVLO
+            let cp_ovp_spike = cur_ms < self.cp_ovp_spike_until_ms;
+            let cp_ovp_drop = !cp_ovp_spike && cur_ms < self.cp_ovp_drop_until_ms;
+            let mut high_v = !force_vbus_5v
+                && !uvlo_active
+                && !cp_ovp_spike
+                && !cp_ovp_drop
+                && !self.chg_disabled
+                && !plc_on;
+            if let Some((ov_vbus, is_spike)) = cp_spike_override {
+                self.actual_vbus_mv = ov_vbus;
+                self.actual_bus_ma = if is_spike { 0.0 } else { 50.0 };
+                high_v = ov_vbus >= 6500.0;
+            } else if cp_ovp_spike {
+                self.actual_vbus_mv = 10_980.0;
+                self.actual_bus_ma = 0.0;
+            } else if cp_ovp_drop {
+                let rem_drop = self.cp_ovp_drop_until_ms.saturating_sub(cur_ms);
+                self.actual_vbus_mv = if rem_drop > 1000 { 60.0 } else { 5150.0 };
+                self.actual_bus_ma = 0.0;
+            } else if !high_v {
                 self.actual_vbus_mv = 5000.0;
                 let cap_5v = if self.chg_disabled || plc_on { 0.0 } else { 1500.0 };
                 let alpha_5v = 1.0 - (-dt_s / 0.35).exp();
@@ -731,9 +779,11 @@ impl SimPlant {
                 let i_cell_est =
                     self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
                 let vbat_est = ocv_now + i_cell_est * r_eff / 1000.0;
+                let cp_ext_drop = self.actual_bus_ma * sc.cp_ext_r_mohm / 1000.0;
                 let cable_drop = self.actual_bus_ma * sc.adapter.cable_r_mohm / 1000.0;
-                let v_src_target = (2.0 * vbat_est + 0.35 * self.actual_bus_ma + cable_drop)
-                    .clamp(8000.0, sc.adapter.vbus_max_mv);
+                let v_src_target =
+                    (2.0 * vbat_est + 0.03 * self.actual_bus_ma + cp_ext_drop + cable_drop)
+                        .clamp(8000.0, sc.adapter.vbus_max_mv);
                 let target_vbus = (v_src_target - cable_drop).max(5000.0);
                 let max_dv = 80.0 * dt_s; // 40mV / 500ms
                 let diff = target_vbus - self.actual_vbus_mv;
@@ -750,9 +800,16 @@ impl SimPlant {
                     self.uvlo_trips += 1;
                     self.actual_vbus_mv = 5000.0;
                     high_v = false;
+                } else if sc.cp_vbus_ovp_mv > 0.0 && self.actual_vbus_mv >= sc.cp_vbus_ovp_mv {
+                    self.cp_ovp_spike_until_ms = cur_ms.saturating_add(1000);
+                    self.cp_ovp_drop_until_ms = cur_ms.saturating_add(3000);
+                    self.cp_ovp_trips += 1;
+                    self.actual_vbus_mv = 10_980.0;
+                    self.actual_bus_ma = 0.0;
+                    high_v = false;
                 }
             } else {
-                // UFCS plant: fast ADSP tracking
+                // UFCS / AP-SVOOC plant
                 let diff = desired_bus - self.actual_bus_ma;
                 let max_step = if diff < 0.0 {
                     sc.adapter.fall_slew_ma_s * dt_s
@@ -763,12 +820,22 @@ impl SimPlant {
                 let i_cell_est =
                     self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
                 let vbat_est = ocv_now + i_cell_est * r_eff / 1000.0;
+                let cp_ext_drop = self.actual_bus_ma * sc.cp_ext_r_mohm / 1000.0;
                 let cable_drop = self.actual_bus_ma * sc.adapter.cable_r_mohm / 1000.0;
-                let v_src = (2.0 * vbat_est + 120.0 + cable_drop).clamp(7800.0, sc.adapter.vbus_max_mv);
+                let v_src = (2.0 * vbat_est + 120.0 + cp_ext_drop + cable_drop)
+                    .clamp(7800.0, sc.adapter.vbus_max_mv);
                 self.actual_vbus_mv = (v_src - cable_drop).clamp(5000.0, sc.adapter.vbus_max_mv);
                 if sc.adapter.vbus_step_mv > 0.0 {
                     self.actual_vbus_mv =
                         (self.actual_vbus_mv / sc.adapter.vbus_step_mv).round() * sc.adapter.vbus_step_mv;
+                }
+                if sc.cp_vbus_ovp_mv > 0.0 && self.actual_vbus_mv >= sc.cp_vbus_ovp_mv {
+                    self.cp_ovp_spike_until_ms = cur_ms.saturating_add(1000);
+                    self.cp_ovp_drop_until_ms = cur_ms.saturating_add(3000);
+                    self.cp_ovp_trips += 1;
+                    self.actual_vbus_mv = 10_980.0;
+                    self.actual_bus_ma = 0.0;
+                    high_v = false;
                 }
             }
 
@@ -1062,6 +1129,8 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                     "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
                     "HARD_RED" => rep.hard_red_events += 1,
                     "EMERG" => rep.emerg_events += 1,
+                    "CP_HEADROOM" => rep.cp_headroom_events += 1,
+                    "HW_TRIP" => rep.hw_trip_events += 1,
                     "BUS_DROP" => rep.bus_drop_events += 1,
                     "REENGAGE" => rep.reengage_count += 1,
                     "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
@@ -1159,6 +1228,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     }
 
     rep.natural_uvlo_trips = plant.uvlo_trips;
+    rep.cp_ovp_trips = plant.cp_ovp_trips;
     rep.final_phase = engine.phase_name();
     rep
 }
@@ -1993,4 +2063,113 @@ fn sim_23_150w_ufcs_tfg_readonly_soft_derate_prevents_80c_cutoff() {
     assert_eq!(rep.failsafe_events, 0);
     assert_eq!(rep.bus_drop_events, 0);
     assert!(rep.end_soc > rep.start_soc + 15);
+}
+
+#[test]
+fn sim_24_1s_aging_high_path_r_svooc_cp_headroom_and_hw_trip_convergence() {
+    // Part A: PKG110 (OnePlus Ace 5, 1S 2:1 CP) aging pack (SOH 80%, 4065mAh, R_cell=44mOhm,
+    // high external bus-referred path R=130mOhm, stock 10.0V CP VBUS_OVP).
+    // Proactive CP_HEADROOM must hold VBUS smoothly below 9.85V with 0 CP OVP trips & 0 FAILSAFE!
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PKG110");
+    cfg.svooc_cv_enable = 1;
+    let sv_ok = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        req_lvl: 73,
+        cp_fault: 0,
+        curr_patched: 10,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        ap_fast: true,
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let mut sc_a = SimScenario::base_op13(14, 80_000);
+    sc_a.model = "PKG110";
+    sc_a.cell_capacity_mah = 4065.0;
+    sc_a.base_r_mohm = 44.0;
+    sc_a.cp_ext_r_mohm = 130.0;
+    sc_a.cp_vbus_ovp_mv = 9950.0;
+    sc_a.start_soc = 28.0;
+    sc_a.start_temp_01c = 385.0;
+    sc_a.duration_s = 240.0;
+    sc_a.cfg_override = Some(cfg.clone());
+    sc_a.svooc_stat = sv_ok;
+
+    let rep_a = run_closed_loop_sim(&sc_a);
+    assert_eq!(rep_a.engage_count, 1, "aging 1S SVOOC must engage cleanly, rep={:?}", rep_a);
+    assert!(
+        rep_a.cp_headroom_events >= 1,
+        "high external path R must trigger proactive CP_HEADROOM before 9.95V CP OVP, rep={:?}",
+        rep_a
+    );
+    assert_eq!(
+        rep_a.cp_ovp_trips, 0,
+        "proactive CP_HEADROOM must prevent 9.95V CP VBUS_OVP oscillation, rep={:?}",
+        rep_a
+    );
+    assert_eq!(rep_a.hw_trip_events, 0);
+    assert_eq!(rep_a.failsafe_events, 0);
+    assert!(rep_a.end_soc >= 42, "must sustain smooth ~50W charging, got {}%", rep_a.end_soc);
+
+    // Part B: Unknown / tighter CP hardware OVP at 9.65V (below proactive 9.85V vbus_soft_max).
+    // HwTripDetector must catch the 11V rail spike + 0V collapse, derate immediately via SoftRatchet,
+    // and converge cleanly within <= 2 hardware trips instead of oscillating 24 times!
+    let mut sc_b = sc_a;
+    sc_b.cp_vbus_ovp_mv = 9650.0;
+    let rep_b = run_closed_loop_sim(&sc_b);
+    assert!(
+        rep_b.hw_trip_events >= 1 && rep_b.hw_trip_events <= 2,
+        "tighter 9.65V CP OVP must converge in 1..=2 HwTrip events, rep={:?}",
+        rep_b
+    );
+    assert!(
+        rep_b.cp_ovp_trips <= 2,
+        "must stop oscillating within <=2 hardware trips, rep={:?}",
+        rep_b
+    );
+    assert_eq!(rep_b.failsafe_events, 0);
+    assert!(rep_b.end_soc >= 38, "must continue stable derated charging, got {}%", rep_b.end_soc);
+}
+
+#[test]
+fn sim_25_2s_ufcs_11v_spike_collapse_derates_without_secondary_failsafe() {
+    // Models GT7Pro 2S UFCS cold/high-R 11V open-circuit rail spike + partial collapse (~7V, ~0A):
+    // HwTripDetector must catch the spike+collapse, derate immediately, and keep ir_drop_hold active
+    // so recovery does not blindly overshoot into FAILSAFE.
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 56.0;
+    sc.start_temp_01c = 200.0;
+    sc.base_r_mohm = 72.0;
+    sc.duration_s = 120.0;
+    sc.disturbances.push(SimDisturbance {
+        start_s: 35.0,
+        end_s: 37.5,
+        kind: DisturbanceKind::CpSpikeTransient {
+            spike_vbus_mv: 10_945.0,
+            collapse_vbus_mv: 6965.0,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(
+        rep.hw_trip_events, 1,
+        "2S UFCS 11V rail spike + collapse to ~7V/0A must trigger HwTripDetector once, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.failsafe_events, 0,
+        "HwTrip derate + ir_drop_hold must prevent secondary FAILSAFE overshoot, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_latches, 0);
+    assert!(rep.end_soc > rep.start_soc + 3);
 }

@@ -49,9 +49,10 @@ pub use engine::{
 };
 #[cfg(test)]
 pub use pid::{
-    GaugeTracker, PidState, RegInput, COOL_TEMP_MAX_01C, HARD_RED_LOCK_EPISODES,
-    HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
-    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, GaugeTracker, HwTripDetector, HwTripKind,
+    PidState, RegInput, COOL_TEMP_MAX_01C, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
+    HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
+    WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 pub use proto::CurrentActuator;
 #[cfg(test)]
