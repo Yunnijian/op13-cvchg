@@ -41,6 +41,13 @@ pub const HARD_RED_REPEAT_WINDOW_MS: u64 = 120_000;
 pub const HARD_RED_LOCK_EPISODES: u8 = 2;
 pub const HIGH_SOC_GENTLE_COARSE_CAP_MA: i64 = 100;
 pub const SLOPE_BRAKE_DV_MV: i64 = 30;
+/// Near-warn / high-SOC coarse-step safety bounds (prevents blind multi-step overshoot on
+/// unchanged gauge frames, post-warn load-shunt dips, or lagged adapter ramp-ups, especially 1S).
+pub const COARSE_NEAR_WARN_MARGIN_MV: i64 = 120;
+pub const COARSE_POST_WARN_MARGIN_MV: i64 = 80;
+pub const COARSE_HIGH_SOC_THRESH: i64 = 65;
+pub const COARSE_MAX_LEAD_1S_MA: i64 = 350;
+pub const COARSE_MAX_LEAD_2S_MA: i64 = 600;
 
 /// 11V-bus direct-charge CP VBUS headroom guardrails (universal across 1S/2S & UFCS/PPS/SVOOC).
 /// Keeps external high-resistance path drop (BTB/PCB/aging pack) safely below 10.0V/10.5V CP VBUS_OVP
@@ -788,15 +795,39 @@ impl PidState {
         }
 
         if adjust != 0 {
+            let near_warn_or_hi_soc =
+                vbat >= eff.warn - COARSE_NEAR_WARN_MARGIN_MV || inp.soc >= COARSE_HIGH_SOC_THRESH;
+            let post_warn_near =
+                self.seen_warn_vbat && vbat >= eff.warn - COARSE_POST_WARN_MARGIN_MV;
+            let coarse_fresh_ok = g.fresh
+                || inp.proto == FastProto::Pps
+                || (!near_warn_or_hi_soc && !self.seen_warn_vbat);
+            let max_lead_ma = if inp.series == CellSeries::S1 && inp.v_high_ok {
+                COARSE_MAX_LEAD_1S_MA
+            } else {
+                COARSE_MAX_LEAD_2S_MA
+            };
+            let lead_headroom_ma = if inp.proto != FastProto::Pps
+                && near_warn_or_hi_soc
+                && !inp.discharging
+                && inp.ibat_ibus.0 > 0
+            {
+                Some((inp.ibat_ibus.0 + max_lead_ma - target).max(0))
+            } else {
+                None
+            };
             let coarse = (adjust > 0
                 && inp.cfg.ramp_coarse_ma > 0
                 && !self.ir_drop_hold
                 && !slope_brake
+                && !post_warn_near
                 && self.ratchet.cap.is_none()
                 && g.seen_fresh
+                && coarse_fresh_ok
                 && !g.stale
                 && inp.cap.0 > 0
-                && target < inp.cap.0 * inp.cfg.ramp_coarse_below_pct / 100)
+                && target < inp.cap.0 * inp.cfg.ramp_coarse_below_pct / 100
+                && lead_headroom_ma != Some(0))
                 .then(|| {
                     let ohms_cap = self.dcir.ohms_coarse_cap_ma(
                         eff,
@@ -805,10 +836,11 @@ impl PidState {
                         inp.v_high_ok,
                         inp.cool_mode,
                     );
+                    let step_cap = lead_headroom_ma.map_or(ohms_cap, |h| ohms_cap.min(h));
                     inp.proto.coarse_raise_step(
                         inp,
                         inp.cool_mode || self.dcir.high_r_mode || vbus_near_warn,
-                        ohms_cap,
+                        step_cap,
                     )
                 })
                 .flatten();

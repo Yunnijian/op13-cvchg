@@ -2173,3 +2173,65 @@ fn sim_25_2s_ufcs_11v_spike_collapse_derates_without_secondary_failsafe() {
     assert_eq!(rep.failsafe_latches, 0);
     assert!(rep.end_soc > rep.start_soc + 3);
 }
+
+#[test]
+fn sim_26_pkx110_1s_high_soc_ufcs_no_coarse_overshoot_and_calm_ocv_recover() {
+    // Part A: OnePlus 13T (PKX110, 1S 2:1 CP) 80W UFCS plugged in at 70% SOC with realistic
+    // 55mOhm cell + transient load shunt pulling vbat briefly below eff.warn at 40..44s:
+    // near-warn/high-SOC coarse guards (freshness + 1S lead cap + post-warn coarse pause)
+    // must keep 0 FAILSAFE and 0 HARD_RED while maintaining smooth charging.
+    let (_pol, cfg, _caps) = policy_and_config_for_model("PKX110");
+    let mut sc = SimScenario::base_op13(15, 80_000);
+    sc.model = "PKX110";
+    sc.cell_capacity_mah = 5600.0;
+    sc.base_r_mohm = 55.0;
+    sc.start_soc = 70.0;
+    sc.start_temp_01c = 365.0;
+    sc.duration_s = 120.0;
+    sc.adapter.transport_lag_ms = 250;
+    sc.adapter.rise_slew_ma_s = 1200.0;
+    sc.cfg_override = Some(cfg.clone());
+    sc.disturbances.push(SimDisturbance {
+        start_s: 40.0,
+        end_s: 44.0,
+        kind: DisturbanceKind::ScreenLoad {
+            i_sys_cell_ma: 1400.0,
+            led_on: true,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PKX110 70% UFCS must engage cleanly, rep={:?}", rep);
+    assert_eq!(
+        rep.failsafe_events, 0,
+        "1S high-SOC UFCS + shunt dip must not overshoot into FAILSAFE, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.hard_red_events, 0,
+        "1S high-SOC UFCS + shunt dip must not hit HARD_RED, rep={:?}",
+        rep
+    );
+    assert!(rep.end_soc >= 74, "must continue charging smoothly past 74%, got {}%", rep.end_soc);
+
+    // Part B: Even under an external 180mV OVP surge forcing a FAILSAFE latch at 75% SOC
+    // (where resting OCV ~4235mV > fixed 4200mV FAILSAFE_RECOVER_MV), calm-OCV recovery
+    // must automatically unlock after 5s zero-current rest and resume derated charging.
+    let mut sc_b = sc;
+    sc_b.start_soc = 75.0;
+    sc_b.disturbances.clear();
+    sc_b.disturbances.push(SimDisturbance {
+        start_s: 10.0,
+        end_s: 16.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 180.0 },
+    });
+    let rep_b = run_closed_loop_sim(&sc_b);
+    assert_eq!(rep_b.failsafe_latches, 1, "transient OVP surge should trigger 1 latch, rep={:?}", rep_b);
+    assert!(
+        rep_b.engage_count >= 2,
+        "high-SOC calm-OCV recovery must re-engage after 5s zero-current rest instead of wedging, rep={:?}",
+        rep_b
+    );
+    assert!(!rep_b.failsafe_breaker);
+    assert_ne!(rep_b.final_phase, "failsafe");
+}

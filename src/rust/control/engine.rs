@@ -30,6 +30,12 @@ pub const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
 /// Adaptive session CV voltage backoff (mV) applied after a 1st FAILSAFE recovery
 /// to widen headroom below `failsafe` on marginal/aging cells without affecting healthy sessions.
 pub const FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV: i64 = 20;
+/// Quiescent high-SOC FAILSAFE_HOLD recovery: when `CHG_DISABLE=1` has held zero-current rest
+/// (`ibat <= 50mA`) below `cfg.warn_zone - 150mV` for >= 5s, allow derated re-engage even when
+/// high-SOC resting OCV stays above fixed `FAILSAFE_RECOVER_MV` (4200mV).
+pub const FAILSAFE_CALM_RECOVER_MARGIN_MV: i64 = 150;
+pub const FAILSAFE_CALM_RECOVER_MS: u64 = 5000;
+pub const FAILSAFE_CALM_MAX_IBAT_MA: i64 = 50;
 /// SOC threshold at which `oplus_vooc_fastchg_work` enables its monotonic `pre_ret_info` ratchet.
 pub const ADSP_VOOC_RATCHET_SOC: i64 = 76;
 
@@ -284,7 +290,7 @@ impl CvStage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoldState {
-    FailsafeLatch,
+    FailsafeLatch { calm_since_ms: u64 },
     FailsafeBreaker,
     HighTemp,
     LowTemp,
@@ -498,7 +504,7 @@ impl ControlEngine {
     }
 
     pub fn is_failsafe_latched(&self) -> bool {
-        matches!(self.phase, ChargePhase::Hold(HoldState::FailsafeLatch))
+        matches!(self.phase, ChargePhase::Hold(HoldState::FailsafeLatch { .. }))
     }
 
     pub fn is_high_temp_hold(&self) -> bool {
@@ -515,7 +521,7 @@ impl ControlEngine {
 
     pub fn phase_name(&self) -> &'static str {
         match &self.phase {
-            ChargePhase::Hold(HoldState::FailsafeLatch) => "failsafe",
+            ChargePhase::Hold(HoldState::FailsafeLatch { .. }) => "failsafe",
             ChargePhase::Hold(HoldState::FailsafeBreaker) => "failsafe_latched",
             ChargePhase::Hold(HoldState::HighTemp) => "high_temp",
             ChargePhase::Hold(HoldState::LowTemp) => "low_temp",
@@ -590,7 +596,7 @@ impl ControlEngine {
     }
 
     pub fn on_clear_chg_disable_failed(&mut self) {
-        self.phase = ChargePhase::Hold(HoldState::FailsafeLatch);
+        self.phase = ChargePhase::Hold(HoldState::FailsafeLatch { calm_since_ms: 0 });
         self.write_fail = true;
     }
 
@@ -1488,7 +1494,7 @@ impl ControlEngine {
         if self.is_failsafe_latched() && obs.usb_online == Some(true) {
             Self::log(ev, format!("{} (failsafe_latched=1 online=1) -> release keep_chg_disable & exit", reason));
             self.preserve_chg_disable = true;
-            self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch), false);
+            self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch { calm_since_ms: 0 }), false);
         } else {
             Self::log(ev, format!("{} -> release all & exit", reason));
             self.enter_phase(ChargePhase::Idle, false);
@@ -1554,14 +1560,38 @@ impl ControlEngine {
 
     fn step_failsafe(&mut self, obs: &TickObs, ev: &mut Vec<TickEvent>) -> Option<TickOutput> {
         let now = obs.now_ms;
-        if self.is_failsafe_latched() {
-            if self.batt.vbat_mv < self.cfg.failsafe_recover_mv {
+        if let ChargePhase::Hold(HoldState::FailsafeLatch { mut calm_since_ms }) = self.phase {
+            let calm_vbat_max = (self.cfg.warn_zone - FAILSAFE_CALM_RECOVER_MARGIN_MV)
+                .max(self.cfg.failsafe_recover_mv);
+            let calm_ok = (self.batt.discharging || self.batt.ibat_ma <= FAILSAFE_CALM_MAX_IBAT_MA)
+                && self.batt.vbat_mv <= calm_vbat_max;
+            let calm_ready = if calm_ok {
+                if calm_since_ms == 0 {
+                    calm_since_ms = now;
+                    false
+                } else {
+                    now.saturating_sub(calm_since_ms) >= FAILSAFE_CALM_RECOVER_MS
+                }
+            } else {
+                calm_since_ms = 0;
+                false
+            };
+            self.phase = ChargePhase::Hold(HoldState::FailsafeLatch { calm_since_ms });
+
+            if self.batt.vbat_mv < self.cfg.failsafe_recover_mv || calm_ready {
                 let breaker = self.session.failsafe_trip_count >= FAILSAFE_MAX_TRIPS;
+                let recover_tag = if self.batt.vbat_mv < self.cfg.failsafe_recover_mv {
+                    "low_vbat"
+                } else {
+                    "calm_ocv"
+                };
                 Self::log(
                     ev,
                     format!(
-                        "FAILSAFE recover vbat={} trip={}/{} next_cap={}mA -> {}",
+                        "FAILSAFE recover ({}) vbat={} ibat={} trip={}/{} next_cap={}mA -> {}",
+                        recover_tag,
                         self.batt.vbat_mv,
+                        self.batt.ibat_ma,
                         self.session.failsafe_trip_count,
                         FAILSAFE_MAX_TRIPS,
                         self.session.ovp_cap_ma.map_or(0, |c| c.0),
@@ -1667,7 +1697,7 @@ impl ControlEngine {
             self.session.ovp_cap_ma = Some(next_cap);
             self.session.ovp_backoff_mv = FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV;
             self.session.conservative_cell = true;
-            self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch), false);
+            self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch { calm_since_ms: 0 }), false);
             Self::log(
                 ev,
                 format!(

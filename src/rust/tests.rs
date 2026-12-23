@@ -6489,3 +6489,146 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
+    use crate::control::{ControlOut, PidState, RegInput, TickEvent};
+
+    let cfg = Config::default();
+    let eff = compute_eff_thresholds(&cfg, 15); // sp=4560, warn=4500, stop=4530
+
+    let step_pid = |pid: &mut PidState,
+                    g: &GaugeTracker,
+                    proto: FastProto,
+                    series: CellSeries,
+                    vbat: i64,
+                    ibat_ibus: i64,
+                    soc: i64,
+                    target: i64| {
+        pid.step(&RegInput {
+            cfg: &cfg,
+            eff: &eff,
+            gauge: g,
+            proto,
+            series,
+            vbat: CellMv(vbat),
+            vbus_mv: 9200,
+            ibat_ibus: BusMa(ibat_ibus),
+            soc,
+            discharging: false,
+            v_high_ok: true,
+            cv_only: false,
+            cap: BusMa(7300),
+            tfg_protect: None,
+            thermal_ceil: BusMa(7300),
+            pps_env: None,
+            kernel_safety: None,
+            dt_ms: 1000,
+            target: BusMa(target),
+            last_written: BusMa(target),
+            cool_mode: false,
+        })
+    };
+
+    // 1. Unchanged gauge frame (`!g.fresh`) near warn / high SOC must NOT take coarse step on UFCS
+    let mut g = GaugeTracker::default();
+    g.update_sample(CellMv(4440), CellMa(3500), CellSeries::S1, true, 1000);
+    g.update_sample(CellMv(4465), CellMa(3600), CellSeries::S1, true, 2000);
+    g.update_sample(CellMv(4465), CellMa(3600), CellSeries::S1, true, 3000); // !fresh, !stale
+    assert!(!g.fresh && !g.stale && g.seen_fresh);
+    let mut pid = PidState::default();
+    let out_unfresh = step_pid(&mut pid, &g, FastProto::Ufcs, CellSeries::S1, 4465, 1800, 70, 2000);
+    assert_eq!(
+        out_unfresh.target_current,
+        BusMa(2020),
+        "unchanged gauge frame near warn/high SOC must take +1% fine step instead of coarse"
+    );
+
+    // 2. Post-warn near-warn dip (`seen_warn_vbat=true`, vbat in `[warn-80, warn)`) must pause coarse
+    g.update_sample(CellMv(4473), CellMa(3576), CellSeries::S1, true, 4000); // fresh
+    let mut pid_pw = PidState {
+        seen_warn_vbat: true,
+        integral: 200,
+        last_error: eff.setpoint - 4473,
+        ..PidState::default()
+    };
+    let out_pw = step_pid(&mut pid_pw, &g, FastProto::Ufcs, CellSeries::S1, 4473, 1788, 70, 2700);
+    assert_eq!(
+        out_pw.target_current,
+        BusMa(2727),
+        "post-warn near-warn dip must step +1% fine rather than +200mA coarse"
+    );
+
+    // 3. 1S high-SOC UFCS lead headroom cap (max +350mA bus over ibat_ibus) prevents runaway pre-command
+    g.update_sample(CellMv(4390), CellMa(3800), CellSeries::S1, true, 5000);
+    let mut pid_lead = PidState {
+        integral: 200,
+        last_error: eff.setpoint - 4390,
+        ..PidState::default()
+    };
+    // ibat_ibus=1900, target=2100 -> remaining lead = 1900 + 350 - 2100 = 150mA (not +500mA)
+    let out_lead = step_pid(&mut pid_lead, &g, FastProto::Ufcs, CellSeries::S1, 4390, 1900, 71, 2100);
+    assert_eq!(
+        out_lead.target_current,
+        BusMa(2250),
+        "1S high-SOC UFCS coarse step must respect +350mA bus lead cap"
+    );
+    // When target already exceeds ibat_ibus + 350mA, coarse is suppressed to +1% fine step
+    let out_over = step_pid(&mut pid_lead, &g, FastProto::Ufcs, CellSeries::S1, 4390, 1900, 71, 2500);
+    assert_eq!(
+        out_over.target_current,
+        BusMa(2525),
+        "target already ahead of 1S lead cap must fall back to +1% fine step"
+    );
+
+    // 4. High-SOC FAILSAFE_HOLD calm-OCV recovery: resting OCV 4235mV (> 4200mV) recovers after 5s zero current
+    let (base, env) = make_temp_env("calm_ocv_recover");
+    fs::write(env.device_model_cache_file(), "PKX110\n").unwrap();
+    let _ = fs::remove_file(&env.conf_path);
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: vbus_mv,
+            ui_soc: 72,
+            vbat_mv,
+            ibat_ma,
+            batt_temp: 365,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = ctl.engine.step_tick(&mk_obs(1000, 4350, 4500, 9200));
+    let _ = ctl.engine.step_tick(&mk_obs(2000, 4595, 5800, 9450)); // instant failsafe latch
+    assert!(ctl.engine.is_failsafe_latched());
+
+    // Active current (ibat=1400 > 50) at 4235mV must NOT start calm timer
+    let _ = ctl.engine.step_tick(&mk_obs(3000, 4235, 1400, 5200));
+    assert!(ctl.engine.is_failsafe_latched());
+
+    // Zero current at 4360mV (> warn 4490 - 150 = 4340mV) must NOT recover
+    let _ = ctl.engine.step_tick(&mk_obs(4000, 4360, 0, 5000));
+    let _ = ctl.engine.step_tick(&mk_obs(10_000, 4360, 0, 5000));
+    assert!(ctl.engine.is_failsafe_latched());
+
+    // Zero current at 4235mV (<= 4340mV): stays latched at +4s, recovers cleanly at +5s
+    let _ = ctl.engine.step_tick(&mk_obs(11_000, 4235, 0, 5000));
+    let _ = ctl.engine.step_tick(&mk_obs(15_000, 4235, 0, 5000));
+    assert!(ctl.engine.is_failsafe_latched(), "must wait full 5s calm window");
+    let out_rec = ctl.engine.step_tick(&mk_obs(16_000, 4235, 0, 5000));
+    assert!(!ctl.engine.is_failsafe_latched(), "calm-OCV must recover after 5s zero-current rest");
+    assert!(
+        out_rec.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("calm_ocv"))),
+        "recovery log must report calm_ocv"
+    );
+    assert!(matches!(out_rec.hw.control, ControlOut::Released { .. }));
+
+    let _ = fs::remove_dir_all(&base);
+}
