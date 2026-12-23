@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v2.4.0-beta.4
-versionCode=143
+version=v2.4.0-beta.5
+versionCode=144
 author=枫落1911
 description=欧加系(一加/OPPO/真我) Rust 统一多协议恒压充电控制：1S/2S 自适应、UFCS/PPS/SVOOC 加速、闭环温控、保护板 T_FG 防断、旁路让渡、多 KMI 内核钩子与充电曲线记录
 updateJson=
