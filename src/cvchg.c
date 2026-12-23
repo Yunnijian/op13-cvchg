@@ -77,7 +77,7 @@ static void puc_restore_all(void);
 
 /* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
  * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
-#define CVCHG_KO_ABI 5
+#define CVCHG_KO_ABI 6
 
 static int ko_abi_get(char *buf, const struct kernel_param *kp)
 {
@@ -3411,8 +3411,9 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 	u8 ask_cmd, tx0, tx1;
 	u32 atype, cur_exp, cur_max, cur_def, cur_temp, tgt_lvl;
 
-	/* 无待回落事务时：仅在用户态预授权解锁且未进入 PID 接管态时放行 */
-	if (!pending_rb && (init_ma < 300 || READ_ONCE(svooc_ibus_ma) >= 300))
+	/* 无待回落事务时：仅在用户态预授权解锁时放行；
+	 * 不因 svooc_ibus_ma >= 300 短路，确保启动瞬断或会话中途掉电重握手仍能解锁首帧上限。 */
+	if (!pending_rb && init_ma < 300)
 		return 0;
 	if (!kaddr_valid(chip) || (chip & 7))
 		return 0;
@@ -3425,7 +3426,8 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 	/* 第 2 步协议层确定性回落（53/53 全兼容，不依赖 fcl_support / 2000ms ap_event）：
 	 * 首次解锁后在紧随其后的首帧 GET_BATT_VOL (0x01) 放行真实电压，并置 adjust_curr=5；
 	 * 下一帧 GET_BATT_VOL (~50-100ms) 原厂协议栈自动回 0x1f 触发二次 ASK_CURRENT_LEVEL，
-	 * 立即把充电器拉回安全原厂 current_expect (= orig_lvl)，同时已解锁的会话上限保持生效。 */
+	 * 立即把充电器拉回当前 current_expect（未接管=原厂起步档，已接管=当前安全期望），
+	 * 避免 req_lvl == cur_exp 时 set_fastchg_current 返回 0 导致适配器目标与 current_pwd 失步。 */
 	if (ask_cmd == 0x01u) {
 		bool armed_rb = false;
 
@@ -3434,7 +3436,7 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 		svooc_lock(&flags);
 		if (g_sv_init_need_rollback && chip == g_sv_init_chip) {
 			g_sv_init_need_rollback = false;
-			if (READ_ONCE(svooc_ibus_ma) < 300 && g_sv_off_adjust_curr > 0) {
+			if (g_sv_off_adjust_curr > 0) {
 				unsigned long adj_a = chip + (unsigned long)g_sv_off_adjust_curr;
 
 				if (kaddr_valid(adj_a) && READ_ONCE(*(const u8 *)adj_a) == 0) {
@@ -3451,7 +3453,7 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	if (ask_cmd != 0x03u)	/* ASK_CURRENT_LEVEL */
 		return 0;
-	if (init_ma < 300 || READ_ONCE(svooc_ibus_ma) >= 300)
+	if (init_ma < 300)
 		return 0;
 
 	tx0_a   = chip + (unsigned long)g_sv_off_txbuff;
@@ -3518,8 +3520,11 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	/* 仅覆写 tx_buff[0] 低 7 位向充电器解锁会话上限；当 adjust_curr 偏移已解码时保持
 	 * current_expect / current_max / current_pwd 全程为安全原厂值，在首帧 0x01 后立即
-	 * 通过协议层 0x1f 确定性拉回 orig_lvl（无 adjust_curr 偏移时退回写 current_expect）。 */
-	if (tgt_lvl > cur_exp && cur_max == cur_exp) {
+	 * 通过协议层 0x1f 确定性拉回 orig_lvl（无 adjust_curr 偏移时退回写 current_expect）。
+	 * 放行接管态重握手下 svooc_curr_pre 刚写入 g_sv_written_max 的窄竞态（仍禁止 cur_max < cur_exp）。 */
+	if (tgt_lvl > cur_exp &&
+	    (cur_max == cur_exp ||
+	     (g_sv_written_max > 0 && cur_max == g_sv_written_max && cur_exp <= cur_max))) {
 		WRITE_ONCE(*(u8 *)tx0_a, (u8)((tx0 & 0x80u) | (tgt_lvl & 0x7Fu)));
 		if (g_sv_off_adjust_curr > 0)
 			g_sv_init_need_rollback = true;

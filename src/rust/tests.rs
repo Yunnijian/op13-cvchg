@@ -5349,7 +5349,9 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
 
     let init_param = env.cvchg_param_dir.join("svooc_init_cap_ma");
     let ibus_param = env.cvchg_param_dir.join("svooc_ibus_ma");
-    fs::write(&init_param, "7300\n").unwrap();
+    // Distinct whitespace sentinel ("7300 \n") verifies startup reconcile silently syncs shadow
+    // without issuing a redundant sysfs write when service.rs already pre-armed 7300.
+    fs::write(&init_param, "7300 \n").unwrap();
     fs::write(&ibus_param, "0\n").unwrap();
     fs::write(
         env.cvchg_param_dir.join("svooc_stat"),
@@ -5358,7 +5360,8 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
     .unwrap();
 
     // 1. P1 regression: Controller startup `init_session` + first `reconcile(Released)` MUST NOT
-    //    wipe pre-armed `svooc_init_cap_ma` back to 0 when AP VOOCPHY + SVOOC_CV_ENABLE=1.
+    //    wipe pre-armed `svooc_init_cap_ma` back to 0 when AP VOOCPHY + SVOOC_CV_ENABLE=1,
+    //    and MUST silently adopt matching pre-armed value without redundant sysfs write.
     let mut ctl = Controller::new(env.clone());
     let (init_hw, init_ev) = ctl.engine.init_session(&StartupObs {
         now_ms: 1000,
@@ -5379,9 +5382,9 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
         exit_code: None,
     });
     assert_eq!(
-        read_trimmed(&init_param).as_deref(),
-        Some("7300"),
-        "startup reconcile must preserve pre-armed svooc_init_cap_ma"
+        fs::read_to_string(&init_param).unwrap(),
+        "7300 \n",
+        "startup reconcile must silently adopt matching pre-armed svooc_init_cap_ma without redundant write"
     );
 
     // 2. WebUI status exposes SVOOC_INIT_CAP_MA for diagnostics

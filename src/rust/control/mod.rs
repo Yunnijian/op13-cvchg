@@ -368,7 +368,9 @@ impl HwReconciler {
         let sv_init_path = env.cvchg_param_dir.join("svooc_init_cap_ma");
         if sv_init_path.exists() {
             let cur_init = read_num_val(&sv_init_path);
-            if (h.svooc_init_cap_ma != self.svooc_init_cap_ma || cur_init != h.svooc_init_cap_ma)
+            if cur_init == h.svooc_init_cap_ma {
+                self.svooc_init_cap_ma = h.svooc_init_cap_ma;
+            } else if (!env.dry_run || h.svooc_init_cap_ma != self.svooc_init_cap_ma)
                 && cv_set(env, "svooc_init_cap_ma", &h.svooc_init_cap_ma.to_string())
             {
                 self.svooc_init_cap_ma = h.svooc_init_cap_ma;
