@@ -98,6 +98,7 @@
   - 运行期先校验整张阶梯表的值域与单调性，再在锁内保存原值并将末档 `target_vbat` 调整到 `ladder_vbat`（默认 `4570 mV`）；关闭钩子或 `rmmod` 时按原值写回。原值表满（256 项）或校验异常时 fail-closed 拒写（状态见 `puc_stat`，可用 `ladder_reset=1` 复位）。
 - **WARM 温区运行期改写（`warm_hook`，统一 `44.0 → 49.5°C`）**：
   - 跨 C14–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work`（辅以 `normal_range` / `init+reset` 多级回退与 `gauge_update_work` / `pps_charge_allow_check`）指纹，经四重连续字段值域校验（保留原厂 `50.0/51.0°C+` `OVER_HIGH` 过温保护）后，将 UFCS/PPS WARM 门槛统一抬至 `49.5°C`，消除 `44.5°C` `SWITCH_TEMP_RANGE` 退出与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V。
+  - ColorOS `17.0.2.30x+` 新状态机（`monitor_work` 无滞回指令）回退到 `normal_range` / `init+reset` 解析 chip 字段后，UFCS 与 PPS 均再从周期运行的 `monitor_work` 序言反解 work 偏移并迁移探针（6.18 PPS 序言多候选按 `x0` 实参使用次数消歧），确保 PPS 在稳态充电中即可捕获而非等待温区切换。
   - 关闭钩子、高温退回、切协议、拔线或卸载模块时原子写回原值 `440`（状态见 15 列 `warm_stat`）。
 - **UFCS PDO 就绪位超时自愈（`pdo_hook`）**：
   - 加载期跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，定位 `ufcs_power_ready` 与超时返回点 `mov w0, #-1`（`0x12800000`）；仅在 UFCS 接管期启用，拦截因 ADSP 回包竞态导致 `ufcs_power_ready` 永久清 0 的死锁并复位就绪位，配合用户态 UFCS 50 mA 量化去重根治温控微步刷写引发的 `ibat` 冻结撞高压掉 5V（状态见 `pdo_stat`）。

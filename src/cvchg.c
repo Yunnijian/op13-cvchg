@@ -1013,6 +1013,9 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *      - UFCS：oplus_ufcs_gauge_update_work（5V 下每 5s 运行）中 ldr+sub #10 偏移；
  *      - PPS ：oplus_pps_charge_allow_check（重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
+ *   3) ColorOS 17.0.2.30x+ 新状态机（monitor_work 无滞回指令）回退到 normal_range / init+reset
+ *      解析 chip 基址偏移；UFCS 与 PPS 均再从周期运行的 monitor_work 序言 sub xR, x0, #work_off
+ *      反解 work 偏移并迁移探针到 monitor_work（多候选时按被当作 x0 实参传入调用的次数消歧）。
  * ==========================================================================*/
 #define WARM_TARGET_TEMP      495	/* 全机型/全协议统一 49.5℃ 安全上限（保留原厂 500/510/530 OVER_HIGH 红线，同时保证 35.0℃ 壳温注入满足 |ΔT|<=14.9℃）*/
 #define WARM_SCAN_MAX_INSNS   6144	/* 0x6000B，覆盖高通/天玑 C14~C17 超长 monitor_work（实测最高 4961 条）*/
@@ -1600,29 +1603,80 @@ static bool warm_scan_init_and_reset(unsigned long fn_init, unsigned long fn_rst
 	return true;
 }
 
-/* 扫描 monitor_work 序言前 24 条指令，查找唯一 sub xRd, x0, #imm（container_of 偏移） */
+/* 扫描 monitor_work 序言前 24 条指令，查找 sub xRd, x0, #imm（container_of 偏移）。
+ * 单候选直接采用（兼容旧固件）；ColorOS 17.0.2.30x+ 新状态机可能出现多个候选
+ * （如 6.18 PPS 序言：x24 = x0 - 0x120 为 chip 字段内部指针，x20 = x0 - 0x170 才是 chip
+ * 基址），此时统计各候选寄存器被当作 x0 实参传入调用（mov x0, xR / mov w0, wR）的次数，
+ * 最高票唯一且非零才接受，否则 fail-closed（写前仍有四重内存指纹兜底）。 */
 static bool warm_scan_work_off(unsigned long fn, int *work_off)
 {
-	int found = -1, cnt = 0, i;
+	int cand_off[4], cand_reg[4], cand_uses[4];
+	int n_cand = 0, n_insns, best = -1, best_cnt = 0;
+	bool tie = false;
+	int i, j;
 
 	for (i = 0; i < 24; i++) {
 		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 rd;
+		int imm;
 
 		if (i > 0 && a64_is_pac_entry(w))
 			break;
-		if ((w & 0xFFC003E0u) == 0xD1000000u) {
-			u32 rd = w & 0x1Fu;
-			int imm = (int)((w >> 10) & 0xFFFu);
+		if ((w & 0xFFC003E0u) != 0xD1000000u)
+			continue;
+		rd = w & 0x1Fu;
+		imm = (int)((w >> 10) & 0xFFFu);
+		if (rd == 31u || imm < 0x80)
+			continue;
+		for (j = 0; j < n_cand; j++) {
+			if (cand_reg[j] == (int)rd)
+				break;
+		}
+		if (j < n_cand) {
+			if (cand_off[j] != imm)
+				return false;	/* 同一寄存器出现多个 container_of 偏移，指纹不可信 */
+			continue;
+		}
+		if (n_cand >= 4)
+			return false;
+		cand_reg[n_cand] = (int)rd;
+		cand_off[n_cand] = imm;
+		cand_uses[n_cand] = 0;
+		n_cand++;
+	}
+	if (n_cand == 0)
+		return false;
+	if (n_cand == 1) {
+		*work_off = cand_off[0];
+		return true;
+	}
 
-			if (rd != 31u && imm >= 0x80) {
-				found = imm;
-				cnt++;
-			}
+	n_insns = warm_fn_insns(fn, WARM_SCAN_MAX_INSNS);
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 rm;
+
+		if ((w & 0xFFE0FFE0u) != 0xAA0003E0u &&	/* mov x0, xR */
+		    (w & 0xFFE0FFE0u) != 0x2A0003E0u)	/* mov w0, wR */
+			continue;
+		rm = a64_rm(w);
+		for (j = 0; j < n_cand; j++) {
+			if (cand_reg[j] == (int)rm)
+				cand_uses[j]++;
 		}
 	}
-	if (cnt != 1 || found < 0x80)
+	for (j = 0; j < n_cand; j++) {
+		if (cand_uses[j] > best_cnt) {
+			best_cnt = cand_uses[j];
+			best = j;
+			tie = false;
+		} else if (cand_uses[j] == best_cnt) {
+			tie = true;
+		}
+	}
+	if (best < 0 || best_cnt == 0 || tie)
 		return false;
-	*work_off = found;
+	*work_off = cand_off[best];
 	return true;
 }
 
@@ -2131,7 +2185,9 @@ static void __init warm_init_hooks(void)
 			}
 		}
 	} else {
-		/* ColorOS 17.0.2.30x+ 回退路径：normal_range 与 charge_allow_check 均直接以 x0 = chip 传参 */
+		/* ColorOS 17.0.2.30x+ 回退路径：normal_range 与 charge_allow_check 均直接以 x0 = chip 传参；
+		 * 若能从周期运行的 oplus_pps_monitor_work 反解出 work 偏移，优先迁移到 monitor_work
+		 * （与 UFCS 30x 路径一致，否则 set_current_temp_normal_range 仅温区切换时才触发）。 */
 		unsigned long fn_init, fn_rst;
 		bool ok30 = false;
 
@@ -2148,14 +2204,28 @@ static void __init warm_init_hooks(void)
 		}
 		if (ok30) {
 			delta = chip_nh - chip_def;
-			g_pps_mon_nh  = chip_nh;
-			g_pps_mon_def = chip_def;
-			if (cv_register_kprobe_mod(&warm_pps_mon_kp,
-						   "oplus_chg_v2:oplus_pps_set_current_temp_normal_range",
-						   "oplus_pps_set_current_temp_normal_range") == 0) {
-				warm_pps_mon_ok = true;
-				pr_info("cvchg: warm pps_norm(30x) @ %px (nh=%#x def=%#x delta=%#x)\n",
-					warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
+			if (fn_mon && warm_scan_work_off(fn_mon, &woff) &&
+			    chip_nh > woff && chip_def > woff) {
+				g_pps_mon_nh  = chip_nh - woff;
+				g_pps_mon_def = chip_def - woff;
+				if (cv_register_kprobe_mod(&warm_pps_mon_kp,
+							   "oplus_chg_v2:oplus_pps_monitor_work",
+							   "oplus_pps_monitor_work") == 0) {
+					warm_pps_mon_ok = true;
+					pr_info("cvchg: warm pps_mon(30x) @ %px (nh=%#x def=%#x woff=%#x delta=%#x)\n",
+						warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def,
+						woff, delta);
+				}
+			} else {
+				g_pps_mon_nh  = chip_nh;
+				g_pps_mon_def = chip_def;
+				if (cv_register_kprobe_mod(&warm_pps_mon_kp,
+							   "oplus_chg_v2:oplus_pps_set_current_temp_normal_range",
+							   "oplus_pps_set_current_temp_normal_range") == 0) {
+					warm_pps_mon_ok = true;
+					pr_info("cvchg: warm pps_norm(30x) @ %px (nh=%#x def=%#x delta=%#x)\n",
+						warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
+				}
 			}
 			g_pps_ac_nh  = chip_nh;
 			g_pps_ac_def = chip_def;
